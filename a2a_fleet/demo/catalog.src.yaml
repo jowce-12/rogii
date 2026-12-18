@@ -1,0 +1,41 @@
+# Demo catalog source. `publish.py` zips each tool directory under demo/tools/,
+# then writes the final catalog with `repo_base` and every `package.sha256` filled in.
+#
+# The demo tools are Python scripts so they run on any OS, hence `{python}`.
+# A real Windows tool is launched directly, e.g.
+#   command: ["{install_dir}/llama-server.exe", "--port", "{port}", "-m", "{install_dir}/model.gguf"]
+
+tools:
+  - id: echo-cli
+    version: 1.0.0
+    description: One-shot command-line tool that reads a prompt on stdin.
+    package:
+      file: echo-cli-1.0.0.zip
+    install:
+      type: zip
+    interface:
+      type: cli
+      command: ["{python}", "{install_dir}/echo_cli.py", "--upper={upper}"]
+      prompt_via: stdin
+      timeout_sec: 30
+    params:
+      upper: {type: bool, default: false}
+
+  - id: mini-llm
+    version: 0.2.0
+    description: Local server with an OpenAI-compatible chat endpoint.
+    requires_approval: true
+    package:
+      file: mini-llm-0.2.0.zip
+    install:
+      type: zip
+    interface:
+      type: openai-http
+      command: ["{python}", "{install_dir}/mini_llm_server.py", "--port", "{port}", "--model", "{model}"]
+      model: "{model}"
+      health_path: /health
+      chat_path: /v1/chat/completions
+      startup_timeout_sec: 20
+      timeout_sec: 60
+    params:
+      model: {type: str, pattern: "[a-z0-9-]{1,32}", default: mini-1}
