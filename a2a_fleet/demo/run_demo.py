@@ -3,6 +3,8 @@
     python demo/run_demo.py                 # everything that needs no model
     python demo/run_demo.py --with-claude   # also the claude agents (db-helper uses the MCP server);
                                             # needs Claude credentials for the gateway process
+    python demo/run_demo.py --with-glm      # also db-helper-glm: GLM-5.3 through the pi agent;
+                                            # needs pi on PATH and ZAI_API_KEY for the gateway process
 
 Everything it creates lives under demo/_work/ and every process it starts is
 stopped again when it finishes.
@@ -94,6 +96,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument('--with-claude', action='store_true',
                         help='also run db-helper and pc-assistant (needs `ant auth login` or ANTHROPIC_API_KEY)')  # fmt: skip
+    parser.add_argument('--with-glm', action='store_true',
+                        help='also run db-helper-glm through pi (needs pi on PATH and ZAI_API_KEY)')  # fmt: skip
     args = parser.parse_args()
     prepare()
     catalog = publish(WORK, f'http://127.0.0.1:{REPO_PORT}/')
@@ -126,13 +130,18 @@ def main() -> None:
         print('\n=== an agent that runs on the PC itself, installed only with her yes ===', flush=True)
         client('ask', 'echo-cli', 'hello from this PC', '-p', 'upper=true', '--no', expect_failure=True)
         client('ask', 'echo-cli', 'hello from this PC', '-p', 'upper=true', '--yes')
+        question = "Summarize last week's incidents and tell me whether one explains my full disk."
         print('\n=== Claude with an MCP server on the gateway, and alice\'s files with her consent ===', flush=True)
         if args.with_claude:
-            client('ask', 'db-helper',
-                   "Summarize last week's incidents and tell me whether one explains my full disk.", '--yes')  # fmt: skip
+            client('ask', 'db-helper', question, '--yes')
             client('ask', 'pc-assistant', 'What takes the most space in my shared folders?', '--yes')
         else:
             print('(skipped: run with --with-claude once the gateway has Claude credentials)', flush=True)
+        print('\n=== the same with GLM-5.3 through the pi agent ===', flush=True)
+        if args.with_glm:
+            client('ask', 'db-helper-glm', question, '--yes')
+        else:
+            print('(skipped: run with --with-glm once pi is installed and ZAI_API_KEY is set)', flush=True)
         print('\n=== what must be refused ===', flush=True)
         client('ask', 'pc-doctor', 'disk?', runtime=f'http://127.0.0.1:{GATEWAY_PORT}',
                token_file=WORK / 'alice.token', expect_failure=True)  # fmt: skip

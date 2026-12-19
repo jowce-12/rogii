@@ -90,6 +90,23 @@ agents:
     mcp_servers: [incident-db]
     client_capabilities: [list_roots, list_dir, read_file]
 
+  # The same job as db-helper, run by the pi coding agent with GLM-5.3 (Z.ai).
+  # Needs pi on the gateway (npm i -g @earendil-works/pi-coding-agent) and
+  # ZAI_API_KEY in the gateway's environment, or --pi-models pointing the zai
+  # provider at another endpoint. pi's own shell and file tools stay off.
+  - id: db-helper-glm
+    version: 1.0.0
+    description: Same as db-helper, answered by GLM-5.3 through the pi agent.
+    runs_on: server
+    install: {type: builtin}
+    interface:
+      type: pi
+      provider: zai
+      model: glm-5.3
+      timeout_sec: 300
+    mcp_servers: [incident-db]
+    client_capabilities: [list_roots, list_dir, read_file]
+
   # Built into the gateway: Claude, with this PC's capabilities as its tools.
   # Needs Claude credentials on the gateway (`ant auth login` or ANTHROPIC_API_KEY).
   - id: pc-assistant

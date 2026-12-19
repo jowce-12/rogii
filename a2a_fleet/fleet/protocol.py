@@ -47,6 +47,9 @@ PARAMS = 'application/vnd.a2a-fleet.params+json'
 
 POLICIES = ('allow', 'ask', 'deny')
 
+# Name of the MCP server that carries client capabilities to pi agents (fleet.pi_bridge).
+PI_BRIDGE_SERVER = 'fleet-pc'
+
 
 @dataclass(frozen=True)
 class CapabilitySpec:

@@ -34,10 +34,15 @@ INSTALL_TYPES = ('zip', 'file', 'msi', 'inno', 'nsis', 'winget', 'builtin')
 # stdio-agent: one process per request speaking JSON lines; may ask the caller's PC for information.
 # claude:      an agent built into the gateway: Claude with the declared client capabilities
 #              and the tools of its MCP servers.
-# mcp:         an MCP server (stdio). Not an agent anyone calls: a tool source for `claude` agents.
-INTERFACE_TYPES = ('cli', 'openai-http', 'stdio-agent', 'claude', 'mcp')
+# pi:          an agent built into the gateway: the pi coding agent (any model pi supports, such
+#              as GLM-5.3) with the same tools as `claude`, its own shell and file tools turned off.
+# mcp:         an MCP server (stdio). Not an agent anyone calls: a tool source for claude and pi agents.
+INTERFACE_TYPES = ('cli', 'openai-http', 'stdio-agent', 'claude', 'pi', 'mcp')
 CLIENT_INTERFACES = ('cli', 'openai-http')
-ASKING_INTERFACES = ('stdio-agent', 'claude')
+ASKING_INTERFACES = ('stdio-agent', 'claude', 'pi')
+MODEL_INTERFACES = ('claude', 'pi')
+PI_THINKING = ('off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')
+PI_NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$')
 PARAM_TYPES = ('str', 'int', 'float', 'bool')
 DEFAULT_CLAUDE_MODEL = 'claude-opus-5-5'
 
@@ -136,6 +141,8 @@ class AgentSpec:
     health_path: str = '/health'
     chat_path: str = '/v1/chat/completions'
     model: str = ''
+    provider: str = ''
+    thinking: str = ''
     system: str = ''
     startup_timeout_sec: float = 30.0
     params: dict[str, ParamSpec] = field(default_factory=dict)
@@ -332,14 +339,17 @@ def _parse_agent(raw: Any) -> AgentSpec:
         isinstance(mcp_servers, list) and all(isinstance(m, str) for m in mcp_servers),
         f'{where}: mcp_servers must be a list of catalog ids',
     )
-    _require(not mcp_servers or interface == 'claude', f'{where}: only claude agents can use mcp_servers')
+    _require(
+        not mcp_servers or interface in MODEL_INTERFACES,
+        f'{where}: only {" and ".join(MODEL_INTERFACES)} agents can use mcp_servers',
+    )
 
     install = raw.get('install') or {}
     install_type = install.get('type')
     _require(install_type in INSTALL_TYPES, f'{where}: install.type must be one of {INSTALL_TYPES}')
     _require(
-        (install_type == 'builtin') == (interface == 'claude'),
-        f'{where}: install.type builtin goes with interface claude, and only with it',
+        (install_type == 'builtin') == (interface in MODEL_INTERFACES),
+        f'{where}: install.type builtin goes with interface {" or ".join(MODEL_INTERFACES)}, and only with them',
     )
     package = raw.get('package') or {}
     package_file = package.get('file')
@@ -391,11 +401,19 @@ def _parse_agent(raw: Any) -> AgentSpec:
     if interface == 'mcp':
         _require(not params or all(spec.default is not None for spec in params.values()),
                  f'{where}: an MCP server is shared, so its parameters need defaults')  # fmt: skip
+    provider = str(iface.get('provider', ''))
+    thinking = str(iface.get('thinking', ''))
+    if interface in MODEL_INTERFACES:
+        _require(not command, f'{where}: a {interface} agent has no command')
+        _require(not params, f'{where}: a {interface} agent takes no parameters')
     if interface == 'claude':
-        _require(not command, f'{where}: a claude agent has no command')
-        _require(not params, f'{where}: a claude agent takes no parameters')
         model = model or DEFAULT_CLAUDE_MODEL
-    else:
+    if interface == 'pi':
+        # These end up as pi command-line arguments, so they are held to a plain shape.
+        _require(PI_NAME_RE.fullmatch(provider) is not None, f'{where}: a pi agent needs interface.provider')
+        _require(PI_NAME_RE.fullmatch(model) is not None, f'{where}: a pi agent needs interface.model')
+        _require(not thinking or thinking in PI_THINKING, f'{where}: interface.thinking must be one of {PI_THINKING}')
+    if interface not in MODEL_INTERFACES:
         _require(
             isinstance(command, list) and command and all(isinstance(a, str) for a in command),
             f'{where}: interface.command must be a non-empty list of strings (argv, not a shell line)',
@@ -448,6 +466,8 @@ def _parse_agent(raw: Any) -> AgentSpec:
         health_path=str(iface.get('health_path', '/health')),
         chat_path=str(iface.get('chat_path', '/v1/chat/completions')),
         model=model,
+        provider=provider,
+        thinking=thinking,
         system=str(iface.get('system', '')),
         startup_timeout_sec=float(iface.get('startup_timeout_sec', 30.0)),
         params=params,

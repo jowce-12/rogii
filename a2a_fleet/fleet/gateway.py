@@ -229,9 +229,11 @@ class ServerAgentExecutor(AgentExecutor):
                 shutil.rmtree(work_dir, ignore_errors=True)
                 return
             work_dir.mkdir(parents=True, exist_ok=True)
+            user = context.call_context.user.user_name
             if self._agent.interface == 'claude':
-                user = context.call_context.user.user_name
                 session: Session = await self._gateway.claude_session(self._agent, prompt, files, user, progress)
+            elif self._agent.interface == 'pi':
+                session = await self._gateway.pi_session(self._agent, prompt, files, user, progress, work_dir)
             else:
                 raw = await asyncio.to_thread(host.open_stdio, self._agent.id, params, work_dir)
                 session = StdioSession(raw)
@@ -442,6 +444,8 @@ class Gateway:
         public_url: str,
         park_timeout: float = DEFAULT_PARK_TIMEOUT,
         claude_client_factory: Callable[[], Any] | None = None,
+        pi_command: str | None = None,
+        pi_models: Path | None = None,
     ) -> None:
         self.catalog = catalog
         self.root = root.resolve()
@@ -454,6 +458,8 @@ class Gateway:
         self._background: set[asyncio.Task[None]] = set()
         self._claude_client_factory = claude_client_factory
         self._claude_client: Any = None
+        self.pi_command = pi_command
+        self.pi_models = pi_models
         self._apps: dict[str, ASGIApp] = {}
         task_store = InMemoryTaskStore()
         for agent in catalog.on('server'):
@@ -515,6 +521,41 @@ class Gateway:
 
                 self._claude_client = anthropic.AsyncAnthropic()
         return ClaudeSession(agent, prompt, files, self._claude_client, tools, self.mcp.call)
+
+    async def pi_session(
+        self,
+        agent: AgentSpec,
+        prompt: str,
+        files: list[dict[str, Any]],
+        user: str,
+        progress: Progress,
+        work_dir: Path,
+    ) -> Session:
+        """A session of a `pi` agent: its own pi process, with the MCP servers this user may use."""
+        from fleet.pi_agent import PiMcpServer, PiSession, find_pi  # noqa: PLC0415
+
+        command = find_pi(self.pi_command)
+        servers = []
+        for server_id in self.catalog.mcp_servers_for(agent, user):
+            await asyncio.to_thread(self.host.ensure, server_id, progress, threading.Event())
+            argv, cwd = self.host.server_command(server_id)
+            servers.append(PiMcpServer(server_id, argv, cwd, self.catalog.get(server_id).timeout_sec))
+        session = PiSession(
+            agent,
+            prompt,
+            files,
+            pi_command=command,
+            mcp_servers=servers,
+            models_file=self.pi_models,
+            run_dir=work_dir / 'pi',
+            bridge_timeout=self.park_timeout + 60,
+        )
+        try:
+            await session.start()
+        except BaseException:
+            await session.close()
+            raise
+        return session
 
     # --- runs waiting on a PC -----------------------------------------------
 
@@ -617,6 +658,9 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument('--public-url', help='URL PCs use to reach the gateway')
     parser.add_argument('--park-timeout', type=float, default=DEFAULT_PARK_TIMEOUT,
                         help='seconds a task may wait for a PC to answer')  # fmt: skip
+    parser.add_argument('--pi', help='pi executable for pi agents (default: pi on PATH)')
+    parser.add_argument('--pi-models', type=Path,
+                        help="models.json handed to every pi run, e.g. to point a provider at an in-house endpoint")  # fmt: skip
     parser.add_argument('--ssl-certfile')
     parser.add_argument('--ssl-keyfile')
     parser.add_argument('--allow-plain-http', action='store_true',
@@ -634,7 +678,13 @@ def main(argv: list[str] | None = None) -> None:
         )
     public_url = args.public_url or f'{"https" if tls else "http"}://{args.host}:{args.port}'
     gateway = Gateway(
-        load_catalog(args.catalog), args.root, Users.load(args.users), public_url, args.park_timeout
+        load_catalog(args.catalog),
+        args.root,
+        Users.load(args.users),
+        public_url,
+        args.park_timeout,
+        pi_command=args.pi,
+        pi_models=args.pi_models,
     )
     logger.info('gateway serving %s with %d server agents', public_url, len(gateway.catalog.on('server')))
     uvicorn.run(

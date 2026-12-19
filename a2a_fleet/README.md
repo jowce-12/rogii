@@ -8,7 +8,8 @@
 사용자 PC                                                  중앙 서버
  앱 / CLI (fleet.client)                                   게이트웨이 (fleet.gateway)
    │ A2A (127.0.0.1, 로컬 토큰)                              ├ 서버 실행 에이전트: exe·CLI·상주 서버·Claude
-   ▼                                                        │    └ Claude 에이전트의 도구: MCP 서버 (DB·Jira 등)
+   ▼                                                        │    ├ Claude 에이전트 / pi 에이전트(GLM-5.3 등)
+                                                            │    └ 그 에이전트들의 도구: MCP 서버 (DB·Jira 등)
  로컬 런타임 (fleet.local_runtime) ── A2A (사용자 토큰) ──▶  ├ GET /agents, GET /client-catalog
                                                             └ 사용자 인증 · 에이전트별 접근 제한
    ├ PC 기능: system_info, list_roots, disk_usage,
@@ -59,6 +60,38 @@ MCP 서버(사내 DB, Jira 등)는 사용자가 직접 부르는 에이전트가
 - MCP 서버 항목은 `/agents` 목록에 나오지 않고 A2A로 직접 호출할 수도 없습니다(404).
 - 데모의 `incident-db`는 MCP Python SDK 2.x(`MCPServer`)로 만든 대역입니다. 도구에서 `ToolError`를 던져야 오류 메시지가 모델에게 전달됩니다.
 
+## pi 에이전트 (GLM-5.3 등)
+
+같은 일을 Claude 대신 [pi](https://pi.dev) 코딩 에이전트와 pi가 지원하는 모델(예: Z.ai의 GLM-5.3)로 할 수 있습니다.
+사용자 입장에서는 똑같이 `ask db-helper-glm "..."`이고, MCP 도구와 PC 기능(동의 포함)도 그대로 씁니다.
+
+```yaml
+- id: db-helper-glm
+  runs_on: server
+  install: {type: builtin}
+  interface: {type: pi, provider: zai, model: glm-5.3, thinking: medium, timeout_sec: 300}
+  mcp_servers: [incident-db]
+  client_capabilities: [list_roots, list_dir, read_file]
+```
+
+준비 (게이트웨이 서버에서):
+- pi 설치: `npm i -g @earendil-works/pi-coding-agent` (Node 20.6+). 다른 위치면 게이트웨이에 `--pi <경로>`.
+- 모델 인증: Z.ai는 게이트웨이 프로세스 환경에 `ZAI_API_KEY` (중국 리전은 `ZAI_CODING_CN_API_KEY`, provider `zai-coding-cn`).
+- 사내에 GLM을 직접 띄웠다면 `--pi-models models.json`으로 제공자 주소를 바꿉니다:
+  ```json
+  {"providers": {"zai": {"baseUrl": "https://glm.corp.example/v1", "apiKey": "$GLM_KEY"}}}
+  ```
+  (테스트도 이 방법으로 `zai` / `glm-5.3` 설정을 그대로 둔 채 주소만 대역 서버로 바꿔 실행합니다.)
+
+동작 방식:
+- 요청마다 pi를 RPC 모드(`pi --mode rpc`)로 하나 띄우고, 그 요청 전용 설정 폴더(`PI_CODING_AGENT_DIR`)에 그 사용자가 쓸 수 있는 MCP 서버만 적은 `mcp.json`을 만듭니다. 끝나면 폴더째 지웁니다.
+- PC 기능은 `fleet-pc`라는 MCP 서버(`fleet/pi_bridge.py`)로 pi에 들어갑니다. 이 서버의 도구 호출은 loopback 연결과 요청별 비밀 토큰으로 게이트웨이에 돌아오고,
+  게이트웨이는 다른 에이전트와 똑같이 PC에 요청합니다(정책·범위·동의·감사).
+- **pi의 기본 도구(read·bash·edit·write)는 모델에 선언하지 않습니다**(`--tools 'mcp__*'`). 공유 게이트웨이에서 켜 두면 아무 사용자의 요청으로 게이트웨이에서 셸 명령이 실행될 수 있기 때문입니다.
+  확장·스킬·프롬프트 템플릿·AGENTS.md도 읽지 않습니다.
+- 시스템 프롬프트는 pi의 기본(코딩 도우미) 대신 카탈로그의 `interface.system` 또는 기본 문구로 바꿉니다.
+- 요청마다 pi 프로세스와 그 MCP 서버 프로세스가 새로 뜹니다(Claude 에이전트처럼 MCP 연결을 공유하지 않음). 격리는 좋지만 시작 비용이 듭니다.
+
 ## 바로 돌려보기
 
 Python 3.11 이상이 필요합니다.
@@ -67,7 +100,8 @@ Python 3.11 이상이 필요합니다.
 pip install -r requirements.txt
 python demo/run_demo.py                 # 패키지 저장소 + 게이트웨이 + alice PC의 로컬 런타임을 띄워 시연하고 정리
 python demo/run_demo.py --with-claude   # Claude 에이전트(db-helper의 MCP 사용 포함)까지 — 게이트웨이에 Claude 자격증명 필요
-python -m pytest -q                     # 70개 테스트
+python demo/run_demo.py --with-glm      # pi + GLM-5.3 에이전트까지 — pi 설치와 ZAI_API_KEY 필요
+python -m pytest -q                     # 81개 테스트 (pi가 없으면 pi를 실행하는 4개는 건너뜀; FLEET_TEST_PI=<pi 경로>로 지정 가능)
 ```
 
 데모 에이전트(`demo/agents/`)는 어느 OS에서나 돌도록 파이썬 스크립트로 만든 대역입니다. 실제로는 그 자리에 `.exe`를 둡니다.
@@ -117,7 +151,8 @@ python -m pytest -q                     # 70개 테스트
 | `openai-http` | 상주 서버를 띄워 두고 `/v1/chat/completions`로 중계 | 서버·PC |
 | `stdio-agent` | 요청마다 프로세스 실행, JSON 줄 프로토콜로 **작업 중 PC 정보 요청 가능** | 서버 |
 | `claude` | 게이트웨이 내장. Claude(`claude-opus-5-5`)가 MCP 서버 도구와 선언된 PC 기능을 도구로 씀 | 서버 |
-| `mcp` | MCP 서버(stdio). 직접 호출하는 에이전트가 아니라 `claude` 에이전트의 도구 공급원 | 서버 |
+| `pi` | 게이트웨이 내장. pi 코딩 에이전트 + 카탈로그가 정한 모델(GLM-5.3 등), 도구는 `claude`와 같음 | 서버 |
+| `mcp` | MCP 서버(stdio). 직접 호출하는 에이전트가 아니라 `claude`·`pi` 에이전트의 도구 공급원 | 서버 |
 
 기존 `.exe`가 작업 중 PC 정보를 요청하게 하려면 `stdio-agent` 프로토콜(stdin/stdout JSON 줄)을 말하게 하면 됩니다.
 형식은 `fleet/adapters.py`의 `StdioAgentSession` 주석에, 예시는 `demo/agents/pc-doctor/pc_doctor.py`에 있습니다.
@@ -155,11 +190,12 @@ PC 정보 요청은 PC가 먼저 연 연결 위로 오므로 **PC에 들어오�
 
 | 항목 | 상태 |
 |---|---|
-| ①②③ 전 흐름, 정책·범위·동의·감사, 우회 호출 거절, 접근 제한, 대기 시간 제한, 취소, 종료 정리 | Linux에서 실행해 확인 (데모 + 테스트 70개) |
+| ①②③ 전 흐름, 정책·범위·동의·감사, 우회 호출 거절, 접근 제한, 대기 시간 제한, 취소, 종료 정리 | Linux에서 실행해 확인 (데모 + 테스트 81개) |
+| pi 에이전트: 실제 pi 1.10.0을 RPC 모드로 띄워 `zai`/`glm-5.3` 설정으로 MCP 도구 + PC 기능(승인·거절), 사용자별 MCP 제한, pi 기본 도구 비노출, 오류 보고, 실행 후 정리 | 테스트로 확인 (모델 응답만 OpenAI 호환 대역) — **실제 GLM-5.3 호출은 미검증** |
 | MCP: 실제 MCP 서버(SDK 2.4) 시작·도구 목록·호출·오류 전달, PC 기능과 한 답변 안에서 함께 사용, 크래시 후 재시작, 종료 정리 | 테스트로 확인 (모델만 대역) |
-| 각 보호 장치(선언 확인 ×2, 범위, 정책 거부, 설치 동의, 필수 확장, 대기 만료, MCP 접근 제한, MCP 직접 호출 차단, 죽은 MCP 연결 폐기) | 하나씩 제거한 사본에서 해당 테스트가 실패함을 확인 |
+| 각 보호 장치(선언 확인 ×2, 범위, 정책 거부, 설치 동의, 필수 확장, 대기 만료, MCP 접근 제한, MCP 직접 호출 차단, 죽은 MCP 연결 폐기, pi 도구 제한, pi 브리지 토큰, pi의 사용자별 MCP 제한) | 하나씩 제거한 사본에서 해당 테스트가 실패함을 확인 |
 | `claude` 에이전트(`db-helper`, `pc-assistant`)의 루프 | 대역 클라이언트로만 확인 — **실제 Claude API 호출은 미검증** |
-| Windows 전반 (경로, 프로세스 트리 종료, cp949 파이프 등) | **미검증** — 코드는 분기해 두었으나 Windows에서 실행하지 못함 |
+| Windows 전반 (경로, 프로세스 트리 종료, cp949 파이프, npm이 만드는 `pi.cmd` 실행 등) | **미검증** — 코드는 분기해 두었으나 Windows에서 실행하지 못함 |
 | `screenshot` (PowerShell), `msi`/`inno`/`nsis`/`winget` 설치, Authenticode 확인 | **미검증** — Windows 전용 코드, 실행해보지 못함 |
 
 ## 운영 시 유의점

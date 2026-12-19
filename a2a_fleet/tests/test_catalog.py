@@ -53,6 +53,15 @@ MCP = {
     'interface': {'type': 'mcp', 'command': ['{install_dir}/kb-server.exe', '--stdio']},
     'allowed_users': ['alice'],
 }
+PI = {
+    'id': 'glm-helper',
+    'version': '1.0',
+    'runs_on': 'server',
+    'install': {'type': 'builtin'},
+    'interface': {'type': 'pi', 'provider': 'zai', 'model': 'glm-5.3', 'thinking': 'medium'},
+    'mcp_servers': ['kb'],
+    'client_capabilities': ['read_file'],
+}
 CLAUDE = {
     'id': 'helper',
     'version': '1.0',
@@ -82,7 +91,9 @@ def changed(agent, **changes):
 
 
 def test_valid_catalog_renders_one_argument_per_template_item():
-    parsed = parse_catalog(catalog(SERVER, CLI, ASKER, MCP, CLAUDE))
+    parsed = parse_catalog(catalog(SERVER, CLI, ASKER, MCP, CLAUDE, PI))
+    glm = parsed.get('glm-helper')
+    assert (glm.provider, glm.model, glm.thinking, glm.mcp_servers) == ('zai', 'glm-5.3', 'medium', ('kb',))
     server = parsed.get('server-agent')
     values = server.resolve_params(None)
     argv = server.render_command({**values, 'install_dir': 'C:/fleet/agents/x', 'port': 5000})
@@ -122,7 +133,12 @@ def test_client_document_holds_only_client_agents_the_user_may_use():
         (changed(SERVER, id='Bad Id'), 'invalid agent id'),
         (changed(MCP, runs_on='client'), 'runs on the client must be'),
         (changed(MCP, interface__command=['{install_dir}/kb.exe', '{port}']), 'unknown placeholder'),
-        (changed(ASKER, mcp_servers=['kb']), 'only claude agents can use mcp_servers'),
+        (changed(ASKER, mcp_servers=['kb']), 'only claude and pi agents can use mcp_servers'),
+        (changed(PI, interface__provider=''), 'needs interface.provider'),
+        (changed(PI, interface__model='glm 5.3 --tools bash'), 'needs interface.model'),
+        (changed(PI, interface__thinking='extreme'), 'interface.thinking must be one of'),
+        (changed(PI, interface__command=['pi']), 'has no command'),
+        (changed(PI, install__type='zip'), 'builtin goes with interface'),
     ],
 )
 def test_malformed_catalog_is_rejected(agent, message):
