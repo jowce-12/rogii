@@ -27,7 +27,7 @@ import threading
 import time
 import uuid
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -222,6 +222,11 @@ class LocalRuntime:
         self._declared: dict[str, tuple[str, ...]] = {}
         self._refresh_lock = asyncio.Lock()
         self._refreshed_at = 0.0
+        # Set by the launcher so the browser screens can stop the runtime it started.
+        self.shutdown_hook: Callable[[], None] | None = None
+        from fleet.web_ui import WebUI  # noqa: PLC0415 - web_ui imports this module for typing only
+
+        self.ui = WebUI(self)
 
     # --- what the gateway offers ----------------------------------------------
 
@@ -299,17 +304,24 @@ class LocalRuntime:
     async def list_agents(self, _: Request) -> JSONResponse:
         """The agents available on this PC."""
         try:
+            return JSONResponse({'agents': await self.listing()})
+        except (httpx.HTTPError, A2AError) as exc:
+            return JSONResponse({'error': f'cannot reach the gateway: {exc}'}, status_code=502)
+
+    async def listing(self) -> list[dict[str, Any]]:
+        """The agents available on this PC, refreshed from the gateway when it is due."""
+        try:
             await self.refresh()
         except (httpx.HTTPError, A2AError, CatalogError, KeyError) as exc:
             if not self._listing:
-                return JSONResponse({'error': f'cannot reach the gateway: {exc}'}, status_code=502)
+                raise httpx.HTTPError(str(exc)) from exc
         agents = []
         for entry in self._listing:
             item = dict(entry)
             if entry['runs_on'] == 'client' and self.host is not None:
                 item['state'] = self.host.state(self.host.catalog.get(entry['id']))
             agents.append(item)
-        return JSONResponse({'agents': agents})
+        return agents
 
     # --- this PC's rules ------------------------------------------------------
 
@@ -390,6 +402,7 @@ class LocalRuntime:
 
         return Starlette(
             routes=[
+                Mount('/ui', app=self.ui.app()),
                 Route('/agents', self.list_agents, methods=['GET']),
                 Mount('/agents', app=AgentDispatcher(self._resolve)),
             ],
@@ -397,6 +410,7 @@ class LocalRuntime:
                 Middleware(
                     BearerAuth,
                     authenticate=lambda token: 'local' if hmac.compare_digest(token, self.token) else None,
+                    own_auth_prefixes=('/ui',),
                 )
             ],
             lifespan=lifespan,

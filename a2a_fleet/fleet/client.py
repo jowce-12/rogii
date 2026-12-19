@@ -5,6 +5,7 @@
     python -m fleet.client --token-file ... ask doc-summarizer "Summarize this" --file report.txt
     python -m fleet.client --token-file ... ask echo-cli "hello" -p upper=true --yes
     python -m fleet.client --token-file ... ask db-helper "Which of those was the worst?" --continue
+    python -m fleet.client --token-file ... ui      # open the browser screens of the local runtime
 
 When an agent wants something from this PC that needs consent, or a PC-run
 agent has to be installed first, the question is shown here: answer y/n, or
@@ -73,6 +74,7 @@ async def ask(
     text: str,
     *,
     files: tuple[Path, ...] = (),
+    blobs: tuple[tuple[str, bytes, str], ...] = (),
     params: dict[str, Any] | None = None,
     decide: Decide,
     answer: Answer | None = None,
@@ -92,6 +94,8 @@ async def ask(
         for path in files:
             media_type = mimetypes.guess_type(path.name)[0] or 'application/octet-stream'
             parts.append(new_raw_part(path.read_bytes(), media_type=media_type, filename=path.name))
+        for name, data, media_type in blobs:  # attachments already in memory: (file name, bytes, media type)
+            parts.append(new_raw_part(data, media_type=media_type or 'application/octet-stream', filename=name))
         if params:
             parts.append(data_part(params, PARAMS))
         message = Message(role=Role.ROLE_USER, message_id=str(uuid.uuid4()), parts=parts, context_id=context_id or '')
@@ -177,6 +181,20 @@ def _params(pairs: list[str]) -> dict[str, str]:
     return result
 
 
+async def _open_ui(base_url: str, token: str) -> int:
+    import webbrowser  # noqa: PLC0415
+
+    async with httpx.AsyncClient(headers={'Authorization': f'Bearer {token}'}, trust_env=False) as http:
+        response = await http.post(f'{base_url.rstrip("/")}/ui/login-link')
+    if response.status_code != 200:
+        print(f'FAILED {response.status_code}: {response.text}', file=sys.stderr)
+        return 1
+    url = response.json()['url']
+    if not webbrowser.open(url):
+        print(f'open this link within a minute: {url}')
+    return 0
+
+
 async def _list(base_url: str, token: str) -> int:
     async with httpx.AsyncClient(headers={'Authorization': f'Bearer {token}'}, trust_env=False) as http:
         response = await http.get(f'{base_url.rstrip("/")}/agents')
@@ -203,6 +221,7 @@ def main(argv: list[str] | None = None) -> None:
                         help="the local runtime's local-token.txt (or set FLEET_TOKEN_FILE)")  # fmt: skip
     commands = parser.add_subparsers(dest='command', required=True)
     commands.add_parser('agents', help='list the agents this PC can use')
+    commands.add_parser('ui', help='open the browser screens of the local runtime')
     sub = commands.add_parser('ask', help='send a request to an agent')
     sub.add_argument('agent')
     sub.add_argument('text')
@@ -229,6 +248,8 @@ def main(argv: list[str] | None = None) -> None:
     try:
         if args.command == 'agents':
             sys.exit(asyncio.run(_list(args.runtime, token)))
+        if args.command == 'ui':
+            sys.exit(asyncio.run(_open_ui(args.runtime, token)))
         context_id = args.context or (last.get(args.agent) if args.resume else None)
         if args.resume and not context_id:
             parser.error(f'no earlier conversation with {args.agent} to continue')

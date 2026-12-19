@@ -77,13 +77,20 @@ class BearerAuth:
         app: ASGIApp,
         authenticate: Callable[[str], str | None],
         public_paths: frozenset[str] = frozenset(),
+        own_auth_prefixes: tuple[str, ...] = (),
     ) -> None:
         self._app = app
         self._authenticate = authenticate
         self._public_paths = public_paths
+        # Paths under these prefixes check their callers themselves (the browser screens).
+        self._own_auth_prefixes = own_auth_prefixes
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope['type'] != 'http' or scope['path'] in self._public_paths:
+        if (
+            scope['type'] != 'http'
+            or scope['path'] in self._public_paths
+            or any(scope['path'] == p or scope['path'].startswith(p + '/') for p in self._own_auth_prefixes)
+        ):
             await self._app(scope, receive, send)
             return
         header = dict(scope['headers']).get(b'authorization', b'').decode('latin-1')

@@ -1,0 +1,16 @@
+# Configuration of the local runtime on one PC. Put it next to a2a-fleet-local.exe as local.yaml,
+# or in %APPDATA%\a2a-fleet\local.yaml. Relative paths are relative to this file.
+
+gateway: https://gateway.corp.example:8700
+gateway_token_file: gateway.token          # the user's token, issued by the gateway's administrator
+# gateway_ca: corp-ca.pem                 # when the gateway's certificate comes from an in-house CA
+port: 8800
+
+# Folders agents may look into. Nothing outside them is ever read.
+allowed_paths:
+  - C:\Users\me\Downloads
+
+# allow | ask | deny for each capability (defaults: read_file and screenshot ask, the rest allow).
+capabilities:
+  read_file: ask
+  screenshot: ask
