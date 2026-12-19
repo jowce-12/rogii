@@ -1,0 +1,236 @@
+"""The user's side: a small command line that talks to the PC's local runtime.
+
+    python -m fleet.client --token-file <root>/local-token.txt agents
+    python -m fleet.client --token-file ... ask pc-doctor "Why is my disk full?"
+    python -m fleet.client --token-file ... ask doc-summarizer "Summarize this" --file report.txt
+    python -m fleet.client --token-file ... ask echo-cli "hello" -p upper=true --yes
+
+When an agent wants something from this PC that needs consent, or a PC-run
+agent has to be installed first, the question is shown here: answer y/n, or
+pass --yes / --no to answer in advance.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import mimetypes
+import os
+import sys
+import uuid
+
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from a2a.client import A2ACardResolver, ClientConfig, ClientFactory
+from a2a.helpers import get_message_text, get_text_parts, new_raw_part, new_text_part
+from a2a.types import Message, Role, SendMessageRequest, TaskState
+from a2a.utils.errors import A2AError
+
+from fleet.protocol import CONSENT_ANSWER, CONSENT_REQUEST, PARAMS, data_part, find_data
+
+
+DEFAULT_RUNTIME = 'http://127.0.0.1:8800'
+
+Decide = Callable[[dict[str, Any], str], Awaitable[bool]]  # consent request, question text
+Answer = Callable[[str], Awaitable[str | None]]  # the agent's question -> reply, or None to give up
+
+
+@dataclass
+class Outcome:
+    """How a request ended."""
+
+    state: str
+    detail: str
+    output: str
+
+    @property
+    def ok(self) -> bool:
+        """Whether the agent completed the request."""
+        return self.state == 'completed'
+
+
+def _state_name(state: int) -> str:
+    return TaskState.Name(state).removeprefix('TASK_STATE_').lower().replace('_', '-')
+
+
+async def ask(
+    base_url: str,
+    token: str,
+    agent_id: str,
+    text: str,
+    *,
+    files: tuple[Path, ...] = (),
+    params: dict[str, Any] | None = None,
+    decide: Decide,
+    answer: Answer | None = None,
+    on_output: Callable[[str], None] | None = None,
+    on_progress: Callable[[str], None] | None = None,
+) -> Outcome:
+    """Sends one request to an agent through the local runtime and follows it to the end."""
+    async with httpx.AsyncClient(
+        headers={'Authorization': f'Bearer {token}'},
+        timeout=httpx.Timeout(30.0, read=600.0),
+        trust_env=False,  # the runtime is on loopback; never send this through a proxy
+    ) as http:
+        card = await A2ACardResolver(http, f'{base_url.rstrip("/")}/agents/{agent_id}').get_agent_card()
+        client = ClientFactory(ClientConfig(httpx_client=http)).create(card)
+        parts = [new_text_part(text)]
+        for path in files:
+            media_type = mimetypes.guess_type(path.name)[0] or 'application/octet-stream'
+            parts.append(new_raw_part(path.read_bytes(), media_type=media_type, filename=path.name))
+        if params:
+            parts.append(data_part(params, PARAMS))
+        message = Message(role=Role.ROLE_USER, message_id=str(uuid.uuid4()), parts=parts)
+        output: list[str] = []
+        while True:
+            state = TaskState.TASK_STATE_UNSPECIFIED
+            status: Message | None = None
+            task_id = context_id = ''
+            async for event in client.send_message(SendMessageRequest(message=message)):
+                kind = event.WhichOneof('payload')
+                if kind == 'task':
+                    task_id, context_id = event.task.id, event.task.context_id
+                    state = event.task.status.state
+                    if event.task.status.HasField('message'):
+                        status = event.task.status.message
+                elif kind == 'status_update':
+                    update = event.status_update
+                    task_id, context_id = update.task_id, update.context_id
+                    state = update.status.state
+                    if update.status.HasField('message'):
+                        status = update.status.message
+                        if state == TaskState.TASK_STATE_WORKING and on_progress:
+                            line = get_message_text(status)
+                            if line:
+                                on_progress(line)
+                elif kind == 'artifact_update':
+                    for chunk in get_text_parts(event.artifact_update.artifact.parts):
+                        output.append(chunk)
+                        if on_output:
+                            on_output(chunk)
+                elif kind == 'message':
+                    output.append(get_message_text(event.message))
+                    state = TaskState.TASK_STATE_COMPLETED
+
+            detail = get_message_text(status) if status else ''
+            if state != TaskState.TASK_STATE_INPUT_REQUIRED:
+                return Outcome(_state_name(state), detail, ''.join(output))
+            consent = find_data(list(status.parts), CONSENT_REQUEST) if status else None
+            if consent is not None:
+                reply = [data_part({'approve': await decide(consent, detail)}, CONSENT_ANSWER)]
+            else:
+                text_reply = await answer(detail) if answer else None
+                if text_reply is None:
+                    return Outcome('input-required', detail, ''.join(output))
+                reply = [new_text_part(text_reply)]
+            message = Message(
+                role=Role.ROLE_USER, message_id=str(uuid.uuid4()), parts=reply, task_id=task_id, context_id=context_id
+            )
+
+
+def make_decider(assume: bool | None) -> Decide:
+    """Answers consent questions from --yes/--no, else asks on the terminal, else refuses."""
+
+    async def decide(_: dict[str, Any], question: str) -> bool:
+        print(f'? {question}', file=sys.stderr, flush=True)
+        if assume is not None:
+            print(f'  -> {"yes" if assume else "no"} (given on the command line)', file=sys.stderr, flush=True)
+            return assume
+        if not sys.stdin.isatty():
+            print('  -> no (no terminal to ask on; pass --yes to agree)', file=sys.stderr, flush=True)
+            return False
+        reply = await asyncio.to_thread(input, '  allow? [y/N] ')
+        return reply.strip().lower() in ('y', 'yes')
+
+    return decide
+
+
+async def _answer_on_terminal(question: str) -> str | None:
+    print(f'? {question}', file=sys.stderr, flush=True)
+    if not sys.stdin.isatty():
+        return None
+    reply = await asyncio.to_thread(input, '  > ')
+    return reply or None
+
+
+def _params(pairs: list[str]) -> dict[str, str]:
+    result = {}
+    for pair in pairs:
+        key, sep, value = pair.partition('=')
+        if not sep or not key:
+            raise SystemExit(f'-p expects key=value, got {pair!r}')
+        result[key] = value
+    return result
+
+
+async def _list(base_url: str, token: str) -> int:
+    async with httpx.AsyncClient(headers={'Authorization': f'Bearer {token}'}, trust_env=False) as http:
+        response = await http.get(f'{base_url.rstrip("/")}/agents')
+    if response.status_code != 200:
+        print(f'FAILED {response.status_code}: {response.text}', file=sys.stderr)
+        return 1
+    for agent in response.json()['agents']:
+        where = agent['runs_on'] + (f' ({agent["state"]})' if 'state' in agent else '')
+        uses = ', '.join(agent.get('client_capabilities') or [])
+        print(f'{agent["id"]:<16} {where:<26} {agent["description"]}')
+        if uses:
+            print(f'{"":<16} may ask this PC for: {uses}')
+    return 0
+
+
+def main(argv: list[str] | None = None) -> None:
+    """Command-line entry point."""
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--runtime', default=os.environ.get('FLEET_RUNTIME', DEFAULT_RUNTIME))
+    parser.add_argument('--token-file', type=Path, default=os.environ.get('FLEET_TOKEN_FILE'),
+                        help="the local runtime's local-token.txt (or set FLEET_TOKEN_FILE)")  # fmt: skip
+    commands = parser.add_subparsers(dest='command', required=True)
+    commands.add_parser('agents', help='list the agents this PC can use')
+    sub = commands.add_parser('ask', help='send a request to an agent')
+    sub.add_argument('agent')
+    sub.add_argument('text')
+    sub.add_argument('--file', action='append', default=[], type=Path, help='attach a file (repeatable)')
+    sub.add_argument('-p', '--param', action='append', default=[], metavar='KEY=VALUE')
+    choice = sub.add_mutually_exclusive_group()
+    choice.add_argument('--yes', action='store_const', const=True, dest='assume', help='agree to every question')
+    choice.add_argument('--no', action='store_const', const=False, dest='assume', help='refuse every question')
+    args = parser.parse_args(argv)
+    if not args.token_file:
+        parser.error('--token-file (or FLEET_TOKEN_FILE) is required')
+    token = Path(args.token_file).read_text(encoding='utf-8').strip()
+
+    try:
+        if args.command == 'agents':
+            sys.exit(asyncio.run(_list(args.runtime, token)))
+        outcome = asyncio.run(
+            ask(
+                args.runtime,
+                token,
+                args.agent,
+                args.text,
+                files=tuple(args.file),
+                params=_params(args.param),
+                decide=make_decider(args.assume),
+                answer=_answer_on_terminal,
+                on_output=lambda chunk: print(chunk, end='', flush=True),
+                on_progress=lambda line: print(f'  [{args.agent}] {line}', file=sys.stderr, flush=True),
+            )
+        )
+    except (A2AError, httpx.HTTPError, OSError) as exc:
+        print(f'FAILED {exc}', file=sys.stderr)
+        sys.exit(1)
+    if outcome.output and not outcome.output.endswith('\n'):
+        print()
+    if not outcome.ok:
+        print(f'FAILED {outcome.state}: {outcome.detail}', file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == '__main__':
+    main()
+

@@ -1,49 +1,120 @@
-"""Shared fixtures: a published demo repository and a live node agent on a loopback port."""
+"""Fixtures: a package repository, a live gateway and a live local runtime on loopback ports."""
 
 from __future__ import annotations
 
+import copy
+import hashlib
+import secrets
 import socket
 import threading
 import time
 
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import uvicorn
+import yaml
 
-from demo.publish import publish
+from demo.publish import DEMO, build_zip
+from fleet.capabilities import LocalPolicy
 from fleet.catalog import load_catalog
-from fleet.node_agent import build_agent_card, build_app
-from fleet.runtime import NodeRuntime
+from fleet.gateway import Gateway, Users
+from fleet.local_runtime import LocalConfig, LocalRuntime
 
 
-TOKEN = 'test-token-' + 'x' * 32
+TESTS = Path(__file__).resolve().parent
+
+PROBE = {
+    'id': 'probe',
+    'version': '1.0.0',
+    'description': 'Test agent that asks for whatever the prompt lists.',
+    'runs_on': 'server',
+    'package': {'file': 'probe-1.0.0.zip'},
+    'install': {'type': 'zip'},
+    'interface': {'type': 'stdio-agent', 'command': ['{python}', '{install_dir}/probe.py'], 'timeout_sec': 30},
+    # disk_usage is declared here but turned off by the test PC's policy; screenshot is not declared.
+    'client_capabilities': ['list_roots', 'disk_usage', 'list_dir', 'read_file'],
+}
+
+
+def free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0))
+        return sock.getsockname()[1]
+
+
+class Server:
+    """A uvicorn server in a background thread."""
+
+    def __init__(self, app, port: int) -> None:
+        self.server = uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', port=port, log_level='warning'))
+        self.thread = threading.Thread(target=self.server.run, daemon=True)
+        self.thread.start()
+        deadline = time.monotonic() + 15
+        while not self.server.started:
+            assert time.monotonic() < deadline, 'server did not start'
+            assert self.thread.is_alive(), 'server thread died'
+            time.sleep(0.05)
+
+    def stop(self) -> None:
+        self.server.should_exit = True
+        self.thread.join(timeout=20)
 
 
 @pytest.fixture
 def published(tmp_path):
-    """Demo packages in a local directory, served to the node through a file:// repository."""
-    catalog_path = publish(tmp_path, (tmp_path / 'repo').as_uri() + '/')
-    return SimpleNamespace(work=tmp_path, catalog_path=catalog_path, catalog=load_catalog(catalog_path))
+    """The demo agents plus the probe, packaged into a file:// repository with their hashes."""
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    source = yaml.safe_load((DEMO / 'catalog.src.yaml').read_text(encoding='utf-8'))
+    agents = [*source['agents'], copy.deepcopy(PROBE)]
+    for agent in agents:
+        if 'package' in agent:
+            folder = TESTS / 'agents' / agent['id'] if agent['id'] == 'probe' else DEMO / 'agents' / agent['id']
+            agent['package']['sha256'] = build_zip(folder, repo / agent['package']['file'])
+    path = tmp_path / 'catalog.yaml'
+    path.write_text(yaml.safe_dump({'repo_base': repo.as_uri() + '/', 'agents': agents}), encoding='utf-8')
+    return SimpleNamespace(work=tmp_path, catalog_path=path, catalog=load_catalog(path), repo=repo)
 
 
 @pytest.fixture
-def node(published):
-    """A node agent served by uvicorn in a background thread."""
-    runtime = NodeRuntime(published.catalog, published.work / 'node')
-    with socket.socket() as sock:
-        sock.bind(('127.0.0.1', 0))
-        port = sock.getsockname()[1]
-    url = f'http://127.0.0.1:{port}'
-    app = build_app(runtime, build_agent_card('test-node', url + '/', runtime.catalog), TOKEN)
-    server = uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', port=port, log_level='warning'))
-    thread = threading.Thread(target=server.run, daemon=True)
-    thread.start()
-    deadline = time.monotonic() + 10
-    while not server.started:
-        assert time.monotonic() < deadline, 'node agent did not start'
-        time.sleep(0.05)
-    handle = SimpleNamespace(url=url, token=TOKEN, runtime=runtime, work=published.work, server=server, thread=thread)
-    yield handle
-    server.should_exit = True
-    thread.join(timeout=15)
+def home(tmp_path):
+    """The folder the test PC shares, with a big download and a log file in it."""
+    root = tmp_path / 'home'
+    (root / 'Downloads').mkdir(parents=True)
+    (root / 'logs').mkdir()
+    (root / 'Downloads' / 'installer.bin').write_bytes(b'\x00\x01' * 150_000)
+    (root / 'logs' / 'sync.log').write_text(''.join(f'sync retry {n}\n' for n in range(5000)), encoding='utf-8')
+    (tmp_path / 'secret.txt').write_text('not shared', encoding='utf-8')
+    return root
+
+
+@pytest.fixture
+def world(published, home, tmp_path):
+    """A gateway with users alice and bob, and alice's PC running a local runtime."""
+    tokens = {name: secrets.token_urlsafe(32) for name in ('alice', 'bob')}
+    users = Users({name: hashlib.sha256(token.encode()).hexdigest() for name, token in tokens.items()})
+    gateway_port, local_port = free_port(), free_port()
+    gateway_url = f'http://127.0.0.1:{gateway_port}'
+    gateway = Gateway(published.catalog, tmp_path / 'gateway', users, gateway_url)
+    gateway_server = Server(gateway.app(), gateway_port)
+
+    policy = LocalPolicy.from_config({'allowed_paths': [str(home)], 'capabilities': {'disk_usage': 'deny'}})
+    config = LocalConfig(gateway=gateway_url, gateway_token=tokens['alice'], policy=policy, port=local_port)
+    runtime = LocalRuntime(config, tmp_path / 'pc')
+    local_server = Server(runtime.app(), local_port)
+
+    yield SimpleNamespace(
+        gateway=gateway,
+        gateway_server=gateway_server,
+        gateway_url=gateway_url,
+        runtime=runtime,
+        local_url=runtime.base_url,
+        local_token=runtime.token,
+        tokens=tokens,
+        home=home,
+        work=tmp_path,
+    )
+    local_server.stop()
+    gateway_server.stop()

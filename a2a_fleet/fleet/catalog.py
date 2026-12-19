@@ -1,12 +1,14 @@
-"""Tool catalog: the node agent's allowlist of what may be installed and how it is launched.
+"""Agent catalog: the one list of agents there are, where each runs, and how it is launched.
 
-The catalog is trusted, admin-authored content that lives on the node. A request
-arriving over A2A can only name a tool id and fill declared parameters; it can
-never supply a URL, a file path or a command line.
+The gateway owns the catalog. It runs the `runs_on: server` agents itself and
+hands the `runs_on: client` entries to each PC's local runtime, which installs
+those on the PC. A request arriving over A2A can only name an agent and fill
+declared parameters; it can never supply a URL, a file path or a command line.
 """
 
 from __future__ import annotations
 
+import copy
 import re
 
 from dataclasses import dataclass, field, replace
@@ -15,20 +17,31 @@ from typing import Any
 
 import yaml
 
+from fleet.protocol import CAPABILITIES
+
 
 ID_RE = re.compile(r'^[a-z0-9][a-z0-9._-]{0,63}$')
 VERSION_RE = re.compile(r'^[0-9A-Za-z][0-9A-Za-z._+-]{0,31}$')
 FILE_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$')
 SHA_RE = re.compile(r'^[0-9a-f]{64}$')
+USER_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._@-]{0,63}$')
 PLACEHOLDER_RE = re.compile(r'\{([a-z_][a-z0-9_]*)\}')
 
-INSTALL_TYPES = ('zip', 'file', 'msi', 'inno', 'nsis', 'winget')
-INTERFACE_TYPES = ('cli', 'openai-http')
+RUNS_ON = ('server', 'client')
+INSTALL_TYPES = ('zip', 'file', 'msi', 'inno', 'nsis', 'winget', 'builtin')
+# cli:         one process per request; prompt on stdin or as an argument; stdout is the reply.
+# openai-http: a long-running server with an OpenAI-compatible chat endpoint.
+# stdio-agent: one process per request speaking JSON lines; may ask the caller's PC for information.
+# claude:      an agent built into the gateway: Claude with the declared client capabilities as tools.
+INTERFACE_TYPES = ('cli', 'openai-http', 'stdio-agent', 'claude')
+CLIENT_INTERFACES = ('cli', 'openai-http')
+ASKING_INTERFACES = ('stdio-agent', 'claude')
 PARAM_TYPES = ('str', 'int', 'float', 'bool')
+DEFAULT_CLAUDE_MODEL = 'claude-opus-5-5'
 
-# Placeholders the node fills in itself. `python` is the interpreter running the
-# node agent; it exists so the demo tools (plain scripts) run on any OS. A real
-# Windows tool launches as `{install_dir}/tool.exe`.
+# Placeholders the host fills in itself. `python` is the interpreter running the
+# gateway or the local runtime; it exists so the demo agents (plain scripts) run
+# on any OS. A real Windows agent launches as `{install_dir}/agent.exe`.
 BUILTINS = ('install_dir', 'port', 'python', 'prompt')
 
 MAX_PROMPT_CHARS_AS_ARG = 8000  # Windows caps a command line at ~32k chars.
@@ -40,7 +53,7 @@ class CatalogError(ValueError):
 
 @dataclass(frozen=True)
 class ParamSpec:
-    """One user-settable parameter of a tool, with the rule its value must pass."""
+    """One user-settable parameter of an agent, with the rule its value must pass."""
 
     name: str
     type: str
@@ -69,9 +82,7 @@ class ParamSpec:
         return value
 
     def _typed(self, value: Any) -> Any:
-        bad = CatalogError(
-            f'parameter {self.name!r}: expected {self.type}, got {value!r}'
-        )
+        bad = CatalogError(f'parameter {self.name!r}: expected {self.type}, got {value!r}')
         if self.type == 'bool':
             if isinstance(value, bool):
                 return value
@@ -86,9 +97,7 @@ class ParamSpec:
             raise bad
         if self.type == 'int':
             # A2A data parts carry every number as a double, so 4 arrives as 4.0.
-            if isinstance(value, int) or (
-                isinstance(value, float) and value.is_integer()
-            ):
+            if isinstance(value, int) or (isinstance(value, float) and value.is_integer()):
                 return int(value)
             if isinstance(value, str) and re.fullmatch(r'-?\d+', value):
                 return int(value)
@@ -104,50 +113,68 @@ class ParamSpec:
 
 
 @dataclass(frozen=True)
-class Tool:
-    """One catalog entry: where the package comes from and how the tool is run."""
+class AgentSpec:
+    """One catalog entry: where the agent runs, where its package comes from, how it is launched."""
 
     id: str
     version: str
     description: str
+    runs_on: str
     install_type: str
     interface: str
-    command: tuple[str, ...]
+    command: tuple[str, ...] = ()
     package_file: str | None = None
     sha256: str | None = None
     signer: str | None = None
     verify_file: str | None = None
     install_args: tuple[str, ...] = ()
     winget_id: str | None = None
-    requires_approval: bool = False
     prompt_via: str = 'stdin'
     timeout_sec: float = 120.0
     health_path: str = '/health'
     chat_path: str = '/v1/chat/completions'
     model: str = ''
+    system: str = ''
     startup_timeout_sec: float = 30.0
     params: dict[str, ParamSpec] = field(default_factory=dict)
+    client_capabilities: tuple[str, ...] = ()
+    allowed_users: tuple[str, ...] | None = None
 
     @property
-    def is_server(self) -> bool:
-        """Whether the tool is a long-running process that must be started."""
+    def is_server_process(self) -> bool:
+        """Whether the agent is a long-running process that must be started before use."""
         return self.interface == 'openai-http'
+
+    @property
+    def needs_install(self) -> bool:
+        """Whether the agent comes from a package (everything except built-in agents)."""
+        return self.install_type != 'builtin'
+
+    @property
+    def accepts_params(self) -> bool:
+        """Whether a request may set parameters (a shared server process takes only its defaults)."""
+        return self.interface in ('cli', 'stdio-agent')
+
+    def allows(self, user: str) -> bool:
+        """Whether `user` may call this agent."""
+        return self.allowed_users is None or user in self.allowed_users
 
     def resolve_params(self, given: dict[str, Any] | None) -> dict[str, Any]:
         """Checks request parameters against the specs and fills in defaults."""
         given = dict(given or {})
+        if given and not self.accepts_params:
+            raise CatalogError(f'{self.id} takes no parameters per request')
         unknown = sorted(set(given) - set(self.params))
         if unknown:
             raise CatalogError(
-                f'tool {self.id!r} has no parameter {unknown[0]!r} '
-                f'(declared: {sorted(self.params)})'
+                f'agent {self.id!r} has no parameter {unknown[0]!r} (declared: {sorted(self.params)})'
             )
         resolved: dict[str, Any] = {}
         for name, spec in self.params.items():
             if name in given:
                 resolved[name] = spec.coerce(given[name])
             elif spec.required:
-                raise CatalogError(f'tool {self.id!r} requires parameter {name!r}')
+                raise CatalogError(f'agent {self.id!r} requires parameter {name!r}')
             else:
                 resolved[name] = spec.default
         return resolved
@@ -161,13 +188,14 @@ class Tool:
         return _substitute(self.model, values)
 
     def summary(self) -> dict[str, Any]:
-        """What a client is allowed to know about this tool."""
+        """What a caller is allowed to know about this agent."""
         return {
             'id': self.id,
             'version': self.version,
             'description': self.description,
+            'runs_on': self.runs_on,
             'interface': self.interface,
-            'requires_approval': self.requires_approval,
+            'client_capabilities': list(self.client_capabilities),
             'params': {
                 name: {
                     'type': spec.type,
@@ -177,34 +205,51 @@ class Tool:
                     **({'pattern': spec.pattern.pattern} if spec.pattern else {}),
                 }
                 for name, spec in self.params.items()
+                if self.accepts_params
             },
         }
 
 
 @dataclass(frozen=True)
 class Catalog:
-    """The set of tools a node may install, and the one place packages come from."""
+    """The set of agents, and the one repository their packages come from."""
 
     repo_base: str
-    tools: dict[str, Tool]
+    agents: dict[str, AgentSpec]
+    raw: dict[str, dict[str, Any]] = field(default_factory=dict)
 
-    def get(self, tool_id: Any) -> Tool:
-        """Returns the tool, or raises `CatalogError` for anything not in the catalog."""
-        if not isinstance(tool_id, str) or tool_id not in self.tools:
+    def get(self, agent_id: Any) -> AgentSpec:
+        """Returns the agent, or raises `CatalogError` for anything not in the catalog."""
+        if not isinstance(agent_id, str) or agent_id not in self.agents:
             raise CatalogError(
-                f'tool {tool_id!r} is not in the catalog (available: {sorted(self.tools)})'
+                f'agent {agent_id!r} is not in the catalog (available: {sorted(self.agents)})'
             )
-        return self.tools[tool_id]
+        return self.agents[agent_id]
+
+    def on(self, runs_on: str) -> list[AgentSpec]:
+        """The agents that run on the server, or on the client."""
+        return [agent for agent in self.agents.values() if agent.runs_on == runs_on]
+
+    def client_document(self, user: str) -> dict[str, Any]:
+        """The catalog a PC's local runtime receives: the client-run agents this user may use."""
+        return {
+            'repo_base': self.repo_base,
+            'agents': [
+                copy.deepcopy(self.raw[agent.id])
+                for agent in self.on('client')
+                if agent.allows(user)
+            ],
+        }
 
 
 def _substitute(template: str, values: dict[str, Any]) -> str:
-    def replace(match: re.Match[str]) -> str:
+    def replace_one(match: re.Match[str]) -> str:
         value = values[match.group(1)]
         if isinstance(value, bool):
             return 'true' if value else 'false'
         return str(value)
 
-    return PLACEHOLDER_RE.sub(replace, template)
+    return PLACEHOLDER_RE.sub(replace_one, template)
 
 
 def _require(condition: bool, message: str) -> None:
@@ -212,8 +257,8 @@ def _require(condition: bool, message: str) -> None:
         raise CatalogError(message)
 
 
-def _parse_param(tool_id: str, name: str, raw: Any) -> ParamSpec:
-    where = f'tool {tool_id!r} parameter {name!r}'
+def _parse_param(agent_id: str, name: str, raw: Any) -> ParamSpec:
+    where = f'agent {agent_id!r} parameter {name!r}'
     _require(isinstance(raw, dict), f'{where}: must be a mapping')
     _require(
         re.fullmatch(r'[a-z_][a-z0-9_]*', name) is not None and name not in BUILTINS,
@@ -225,10 +270,7 @@ def _parse_param(tool_id: str, name: str, raw: Any) -> ParamSpec:
     choices = raw.get('choices')
     if ptype == 'str':
         # An unconstrained string would let a request smuggle extra flags into argv.
-        _require(
-            bool(pattern) or bool(choices),
-            f'{where}: a str parameter needs `pattern` or `choices`',
-        )
+        _require(bool(pattern) or bool(choices), f'{where}: a str parameter needs `pattern` or `choices`')
         _require(
             raw.get('min') is None and raw.get('max') is None,
             f'{where}: `min`/`max` only apply to int and float',
@@ -251,22 +293,34 @@ def _parse_param(tool_id: str, name: str, raw: Any) -> ParamSpec:
     return spec
 
 
-def _parse_tool(raw: Any) -> Tool:
-    _require(isinstance(raw, dict), 'each tool must be a mapping')
-    tool_id = raw.get('id')
+def _parse_agent(raw: Any) -> AgentSpec:
+    _require(isinstance(raw, dict), 'each agent must be a mapping')
+    agent_id = raw.get('id')
     _require(
-        isinstance(tool_id, str) and ID_RE.fullmatch(tool_id) is not None,
-        f'invalid tool id {tool_id!r}',
+        isinstance(agent_id, str) and ID_RE.fullmatch(agent_id) is not None,
+        f'invalid agent id {agent_id!r}',
     )
-    where = f'tool {tool_id!r}'
+    where = f'agent {agent_id!r}'
     version = str(raw.get('version', ''))
     _require(VERSION_RE.fullmatch(version) is not None, f'{where}: invalid version')
+    runs_on = raw.get('runs_on')
+    _require(runs_on in RUNS_ON, f'{where}: runs_on must be one of {RUNS_ON}')
+
+    iface = raw.get('interface') or {}
+    interface = iface.get('type')
+    _require(interface in INTERFACE_TYPES, f'{where}: interface.type must be one of {INTERFACE_TYPES}')
+    if runs_on == 'client':
+        _require(
+            interface in CLIENT_INTERFACES,
+            f'{where}: an agent that runs on the client must be one of {CLIENT_INTERFACES}',
+        )
 
     install = raw.get('install') or {}
     install_type = install.get('type')
+    _require(install_type in INSTALL_TYPES, f'{where}: install.type must be one of {INSTALL_TYPES}')
     _require(
-        install_type in INSTALL_TYPES,
-        f'{where}: install.type must be one of {INSTALL_TYPES}',
+        (install_type == 'builtin') == (interface == 'claude'),
+        f'{where}: install.type builtin goes with interface claude, and only with it',
     )
     package = raw.get('package') or {}
     package_file = package.get('file')
@@ -274,10 +328,11 @@ def _parse_tool(raw: Any) -> Tool:
     winget_id = install.get('winget_id')
     if install_type == 'winget':
         _require(
-            isinstance(winget_id, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.+_-]*', winget_id) is not None,
+            isinstance(winget_id, str)
+            and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.+_-]*', winget_id) is not None,
             f'{where}: winget install needs a valid install.winget_id',
         )
-    else:
+    elif install_type != 'builtin':
         _require(
             isinstance(package_file, str) and FILE_RE.fullmatch(package_file) is not None,
             f'{where}: package.file must be a plain file name',
@@ -287,32 +342,47 @@ def _parse_tool(raw: Any) -> Tool:
             f'{where}: package.sha256 must be 64 lowercase hex characters',
         )
 
-    iface = raw.get('interface') or {}
-    interface = iface.get('type')
-    _require(
-        interface in INTERFACE_TYPES,
-        f'{where}: interface.type must be one of {INTERFACE_TYPES}',
-    )
-    command = iface.get('command')
-    _require(
-        isinstance(command, list) and command and all(isinstance(a, str) for a in command),
-        f'{where}: interface.command must be a non-empty list of strings (argv, not a shell line)',
-    )
-
     params_raw = raw.get('params') or {}
     _require(isinstance(params_raw, dict), f'{where}: params must be a mapping')
-    params = {name: _parse_param(tool_id, name, spec) for name, spec in params_raw.items()}
+    params = {name: _parse_param(agent_id, name, spec) for name, spec in params_raw.items()}
 
+    capabilities = raw.get('client_capabilities') or []
+    _require(
+        isinstance(capabilities, list) and all(isinstance(c, str) for c in capabilities),
+        f'{where}: client_capabilities must be a list of names',
+    )
+    for name in capabilities:
+        _require(name in CAPABILITIES, f'{where}: unknown client capability {name!r} (known: {sorted(CAPABILITIES)})')
+    if capabilities:
+        _require(
+            runs_on == 'server' and interface in ASKING_INTERFACES,
+            f'{where}: only server agents of type {ASKING_INTERFACES} can ask for client capabilities',
+        )
+
+    users = raw.get('allowed_users')
+    if users is not None:
+        _require(
+            isinstance(users, list) and all(isinstance(u, str) and USER_RE.fullmatch(u) for u in users),
+            f'{where}: allowed_users must be a list of user names',
+        )
+
+    command = iface.get('command') or []
     prompt_via = iface.get('prompt_via', 'stdin')
     model = str(iface.get('model', ''))
+    if interface == 'claude':
+        _require(not command, f'{where}: a claude agent has no command')
+        _require(not params, f'{where}: a claude agent takes no parameters')
+        model = model or DEFAULT_CLAUDE_MODEL
+    else:
+        _require(
+            isinstance(command, list) and command and all(isinstance(a, str) for a in command),
+            f'{where}: interface.command must be a non-empty list of strings (argv, not a shell line)',
+        )
     allowed = set(params) | {'install_dir', 'python'}
     if interface == 'openai-http':
         allowed.add('port')
-        _require(
-            any('{port}' in arg for arg in command),
-            f'{where}: an openai-http command must take {{port}}',
-        )
-    else:
+        _require(any('{port}' in arg for arg in command), f'{where}: an openai-http command must take {{port}}')
+    elif interface == 'cli':
         _require(prompt_via in ('stdin', 'arg'), f'{where}: prompt_via must be stdin or arg')
         if prompt_via == 'arg':
             allowed.add('prompt')
@@ -337,10 +407,11 @@ def _parse_tool(raw: Any) -> Tool:
         for name in PLACEHOLDER_RE.findall(template):
             _require(name == 'install_dir', f'{where}: install.args may only use {{install_dir}}')
 
-    return Tool(
-        id=tool_id,
+    return AgentSpec(
+        id=agent_id,
         version=version,
         description=str(raw.get('description', '')),
+        runs_on=runs_on,
         install_type=install_type,
         interface=interface,
         command=tuple(command),
@@ -350,35 +421,40 @@ def _parse_tool(raw: Any) -> Tool:
         verify_file=install.get('verify_file'),
         install_args=tuple(install_args),
         winget_id=winget_id,
-        requires_approval=bool(raw.get('requires_approval', False)),
         prompt_via=prompt_via,
         timeout_sec=float(iface.get('timeout_sec', 120.0)),
         health_path=str(iface.get('health_path', '/health')),
         chat_path=str(iface.get('chat_path', '/v1/chat/completions')),
         model=model,
+        system=str(iface.get('system', '')),
         startup_timeout_sec=float(iface.get('startup_timeout_sec', 30.0)),
         params=params,
+        client_capabilities=tuple(capabilities),
+        allowed_users=tuple(users) if users is not None else None,
     )
 
 
 def parse_catalog(raw: Any) -> Catalog:
     """Validates a parsed catalog document."""
     _require(isinstance(raw, dict), 'catalog must be a mapping')
-    repo_base = raw.get('repo_base')
-    _require(
-        isinstance(repo_base, str)
-        and repo_base.startswith(('https://', 'http://', 'file://'))
-        and repo_base.endswith('/'),
-        'repo_base must be an http(s):// or file:// URL ending in "/"',
-    )
-    tools_raw = raw.get('tools')
-    _require(isinstance(tools_raw, list) and bool(tools_raw), 'catalog needs a non-empty `tools` list')
-    tools: dict[str, Tool] = {}
-    for item in tools_raw:
-        tool = _parse_tool(item)
-        _require(tool.id not in tools, f'duplicate tool id {tool.id!r}')
-        tools[tool.id] = tool
-    return Catalog(repo_base=repo_base, tools=tools)
+    repo_base = raw.get('repo_base', '')
+    agents_raw = raw.get('agents')
+    _require(isinstance(agents_raw, list), 'catalog needs an `agents` list')
+    agents: dict[str, AgentSpec] = {}
+    raws: dict[str, dict[str, Any]] = {}
+    for item in agents_raw:
+        agent = _parse_agent(item)
+        _require(agent.id not in agents, f'duplicate agent id {agent.id!r}')
+        agents[agent.id] = agent
+        raws[agent.id] = copy.deepcopy(item)
+    if any(agent.package_file for agent in agents.values()):
+        _require(
+            isinstance(repo_base, str)
+            and repo_base.startswith(('https://', 'http://', 'file://'))
+            and repo_base.endswith('/'),
+            'repo_base must be an http(s):// or file:// URL ending in "/"',
+        )
+    return Catalog(repo_base=repo_base, agents=agents, raw=raws)
 
 
 def load_catalog(path: str | Path) -> Catalog:

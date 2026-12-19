@@ -1,7 +1,7 @@
-"""Packages the demo tools into a repository directory and writes the catalog for it.
+"""Packages the demo agents into a repository directory and writes the catalog for it.
 
-This is the release step: the SHA-256 a node later insists on is computed here,
-from the exact bytes that are published.
+This is the release step: the SHA-256 that a host later insists on is computed
+here, from the exact bytes that are published.
 
     python demo/publish.py --out demo/_work --repo-base http://127.0.0.1:8900/
 """
@@ -22,7 +22,7 @@ FIXED_TIME = (2026, 1, 1, 0, 0, 0)  # constant timestamps keep the archive bytes
 
 
 def build_zip(source: Path, archive: Path) -> str:
-    """Zips a tool directory and returns the archive's SHA-256."""
+    """Zips an agent directory and returns the archive's SHA-256."""
     with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED) as bundle:
         for path in sorted(p for p in source.rglob('*') if p.is_file()):
             if '__pycache__' in path.parts:
@@ -40,10 +40,12 @@ def publish(out: Path, repo_base: str) -> Path:
     repo.mkdir(parents=True, exist_ok=True)
     catalog = yaml.safe_load((DEMO / 'catalog.src.yaml').read_text(encoding='utf-8'))
     catalog = {'repo_base': repo_base, **catalog}
-    for tool in catalog['tools']:
-        archive = repo / tool['package']['file']
-        tool['package']['sha256'] = build_zip(DEMO / 'tools' / tool['id'], archive)
-        print(f'published {archive.name}  sha256={tool["package"]["sha256"]}')
+    for agent in catalog['agents']:
+        if 'package' not in agent:
+            continue
+        archive = repo / agent['package']['file']
+        agent['package']['sha256'] = build_zip(DEMO / 'agents' / agent['id'], archive)
+        print(f'published {archive.name}  sha256={agent["package"]["sha256"][:16]}…')
     path = out / 'catalog.yaml'
     path.write_text(yaml.safe_dump(catalog, sort_keys=False), encoding='utf-8')
     return path

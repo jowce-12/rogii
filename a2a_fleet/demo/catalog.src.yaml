@@ -1,18 +1,60 @@
-# Demo catalog source. `publish.py` zips each tool directory under demo/tools/,
+# Demo catalog source. `publish.py` zips each packaged agent under demo/agents/,
 # then writes the final catalog with `repo_base` and every `package.sha256` filled in.
 #
-# The demo tools are Python scripts so they run on any OS, hence `{python}`.
-# A real Windows tool is launched directly, e.g.
-#   command: ["{install_dir}/llama-server.exe", "--port", "{port}", "-m", "{install_dir}/model.gguf"]
+# The demo agents are Python scripts so they run on any OS, hence `{python}`.
+# A real Windows agent is launched directly, e.g.
+#   command: ["{install_dir}/pc-doctor.exe"]
 
-tools:
+agents:
+  # Runs on the server and asks the caller's PC for information while it works.
+  - id: pc-doctor
+    version: 1.0.0
+    description: Explains what fills the disk of the PC that asks.
+    runs_on: server
+    package: {file: pc-doctor-1.0.0.zip}
+    install: {type: zip}
+    interface:
+      type: stdio-agent
+      command: ["{python}", "{install_dir}/pc_doctor.py"]
+      timeout_sec: 60
+    client_capabilities: [system_info, list_roots, disk_usage, list_dir, read_file]
+
+  # Runs on the server and works only on files the user attaches.
+  - id: doc-summarizer
+    version: 1.0.0
+    description: Counts lines and words of attached text files.
+    runs_on: server
+    package: {file: doc-summarizer-1.0.0.zip}
+    install: {type: zip}
+    interface:
+      type: stdio-agent
+      command: ["{python}", "{install_dir}/doc_summarizer.py"]
+      timeout_sec: 60
+
+  # A long-running server with an OpenAI-compatible endpoint, shared by everyone.
+  - id: mini-llm
+    version: 0.2.0
+    description: Local LLM server with an OpenAI-compatible chat endpoint.
+    runs_on: server
+    allowed_users: [alice]
+    package: {file: mini-llm-0.2.0.zip}
+    install: {type: zip}
+    interface:
+      type: openai-http
+      command: ["{python}", "{install_dir}/mini_llm_server.py", "--port", "{port}", "--model", "{model}"]
+      model: "{model}"
+      startup_timeout_sec: 20
+      timeout_sec: 60
+    params:
+      model: {type: str, pattern: "[a-z0-9-]{1,32}", default: mini-1}
+
+  # Installed on and run by the PC itself, after the person at the PC agrees.
   - id: echo-cli
     version: 1.0.0
-    description: One-shot command-line tool that reads a prompt on stdin.
-    package:
-      file: echo-cli-1.0.0.zip
-    install:
-      type: zip
+    description: One-shot command-line tool that runs on the PC.
+    runs_on: client
+    package: {file: echo-cli-1.0.0.zip}
+    install: {type: zip}
     interface:
       type: cli
       command: ["{python}", "{install_dir}/echo_cli.py", "--upper={upper}"]
@@ -21,21 +63,14 @@ tools:
     params:
       upper: {type: bool, default: false}
 
-  - id: mini-llm
-    version: 0.2.0
-    description: Local server with an OpenAI-compatible chat endpoint.
-    requires_approval: true
-    package:
-      file: mini-llm-0.2.0.zip
-    install:
-      type: zip
+  # Built into the gateway: Claude, with this PC's capabilities as its tools.
+  # Needs Claude credentials on the gateway (`ant auth login` or ANTHROPIC_API_KEY).
+  - id: pc-assistant
+    version: 1.0.0
+    description: Answers free-form questions about the PC that asks.
+    runs_on: server
+    install: {type: builtin}
     interface:
-      type: openai-http
-      command: ["{python}", "{install_dir}/mini_llm_server.py", "--port", "{port}", "--model", "{model}"]
-      model: "{model}"
-      health_path: /health
-      chat_path: /v1/chat/completions
-      startup_timeout_sec: 20
-      timeout_sec: 60
-    params:
-      model: {type: str, pattern: "[a-z0-9-]{1,32}", default: mini-1}
+      type: claude
+      model: claude-opus-5-5
+    client_capabilities: [system_info, list_roots, disk_usage, list_dir, read_file, screenshot]

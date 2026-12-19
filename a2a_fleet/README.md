@@ -1,129 +1,141 @@
-# a2a_fleet — 중앙 에이전트가 A2A로 LLM 도구를 설치·실행·호출하는 프로토타입
+# a2a_fleet — 중앙 A2A 게이트웨이 + PC별 로컬 런타임 프로토타입
 
-각 PC에 **노드 에이전트**(A2A 서버)를 하나 띄우고, **중앙**(A2A 클라이언트)이 "도구 ID + 파라미터"만 보내면
-노드가 다운로드 → 해시 검증 → 설치 → 기동 → 프롬프트 호출까지 처리합니다.
-도구 자체는 A2A를 몰라도 됩니다. 노드 에이전트가 어댑터로 감쌉니다.
+중앙 서버에 **게이트웨이**를 두고, 각 PC에는 **로컬 런타임**을 하나씩 둡니다. 사용자의 앱은 자기 PC의 로컬 런타임에만 A2A로 요청하고,
+에이전트가 서버에서 돌든 PC에서 돌든 똑같이 씁니다. 서버에서 도는 에이전트도 작업 도중 **그 PC의 정보**(파일·폴더·디스크·화면 등)를
+요청할 수 있고, 어디까지 줄지는 PC 쪽이 정합니다.
 
 ```
-중앙 (fleet.central / fleet.llm_agent)          A2A 클라이언트
-        │  JSON-RPC + SSE, Bearer 토큰
-        ▼
-노드 에이전트 (fleet.node_agent)                 A2A 서버, PC마다 1개
-        │  카탈로그(허용 목록) · 설치기 · 프로세스 관리 · 어댑터
-        ▼
-tool-a.exe (CLI)      tool-b.exe (OpenAI 호환 서버)
+사용자 PC                                                  중앙 서버
+ 앱 / CLI (fleet.client)                                   게이트웨이 (fleet.gateway)
+   │ A2A (127.0.0.1, 로컬 토큰)                              ├ 서버 실행 에이전트: exe·CLI·상주 서버·Claude
+   ▼                                                        ├ GET /agents, GET /client-catalog
+ 로컬 런타임 (fleet.local_runtime) ── A2A (사용자 토큰) ──▶  └ 사용자 인증 · 에이전트별 접근 제한
+   ├ PC 기능: system_info, list_roots, disk_usage,
+   │          list_dir, read_file, screenshot (정책·폴더 범위·동의·감사 로그)
+   └ PC 실행 에이전트 (동의 후 설치)
 ```
+
+## 에이전트가 PC 정보를 얻는 세 가지 방식
+
+| 방식 | 동작 | 데모 에이전트 |
+|---|---|---|
+| ① 첨부 | 사용자가 파일을 요청에 붙여 보냄 | `doc-summarizer` |
+| ② 작업 중 요청 | 서버 에이전트가 작업 도중 멈추고 PC에 요청 → 로컬 런타임이 정책대로 응답·거절·사용자 확인 | `pc-doctor`(exe형), `pc-assistant`(Claude) |
+| ③ PC에서 실행 | 에이전트를 PC에 설치해 로컬에서 실행 (설치는 항상 사용자 동의 후) | `echo-cli` |
+
+그 밖에 PC 정보가 필요 없는 공용 에이전트(`mini-llm`, OpenAI 호환 상주 서버)도 같은 방식으로 씁니다.
 
 ## 바로 돌려보기
 
-Python 3.10 이상이 필요합니다.
+Python 3.11 이상이 필요합니다.
 
 ```bash
 pip install -r requirements.txt
-python demo/run_demo.py     # 저장소 1개 + 노드 2개를 로컬에 띄워 전 과정을 시연하고 정리
-python -m pytest -q         # 43개 테스트
+python demo/run_demo.py     # 패키지 저장소 + 게이트웨이 + alice PC의 로컬 런타임을 띄워 전 과정을 시연하고 정리
+python -m pytest -q         # 60개 테스트
 ```
 
-데모 도구 두 개(`demo/tools/`)는 어느 OS에서나 돌도록 파이썬 스크립트로 만든 대역입니다.
-`echo-cli`는 stdin으로 프롬프트를 받는 CLI형, `mini-llm`은 `/v1/chat/completions`를 스트리밍하는 서버형입니다.
+데모 에이전트(`demo/agents/`)는 어느 OS에서나 돌도록 파이썬 스크립트로 만든 대역입니다. 실제로는 그 자리에 `.exe`를 둡니다.
 
 ## 실제로 쓰는 순서
 
-1. **카탈로그 작성** — 노드가 설치해도 되는 도구 목록. 형식은 아래 참고.
-2. **노드 에이전트 실행** (PC마다)
-   ```
-   python -m fleet.node_agent --catalog catalog.yaml --root C:\fleet --name pc-01 --port 8801
-   ```
-   최초 실행 시 `<root>/token.txt`에 토큰을 만듭니다. 루프백이 아닌 주소로 열려면
-   `--ssl-certfile/--ssl-keyfile`을 주거나, 앞단에서 TLS를 종단한다면 `--allow-plain-http`를 명시해야 합니다.
-3. **중앙에서 노드 목록 작성** (`nodes.yaml`)
+1. **카탈로그** (`catalog.yaml`, 게이트웨이에 둠) — 에이전트마다 어디서 돌지(`runs_on`), 형태, 패키지와 SHA-256, PC에 요청할 수 있는 기능.
+   `demo/catalog.src.yaml`이 예시이고, `demo/publish.py`가 패키징하면서 해시를 채웁니다.
+2. **사용자 목록** (`users.yaml`) — 토큰 자체가 아니라 SHA-256만 저장합니다.
    ```yaml
-   nodes:
-     pc-01:
-       url: https://pc-01.corp.example:8801
-       token_file: tokens/pc-01.txt      # 또는 token_env: FLEET_TOKEN_PC01
+   users:
+     alice: {token_sha256: <토큰의 sha256 64자>}
    ```
-4. **명령**
+3. **게이트웨이**
    ```
-   python -m fleet.central --nodes nodes.yaml nodes                       # 에이전트 카드 조회
-   python -m fleet.central --nodes nodes.yaml status                      # 전 노드 상태
-   python -m fleet.central --nodes nodes.yaml run all mini-llm -p model=mini-1 --yes
-   python -m fleet.central --nodes nodes.yaml invoke pc-01 mini-llm "안녕"
-   python -m fleet.central --nodes nodes.yaml stop all mini-llm
-   python -m fleet.central --nodes nodes.yaml ask "모든 노드에 mini-llm을 띄워줘"
+   python -m fleet.gateway --catalog catalog.yaml --users users.yaml --root D:\gateway ^
+       --host 0.0.0.0 --port 8700 --ssl-certfile cert.pem --ssl-keyfile key.pem --public-url https://gw.corp:8700
    ```
-   `run` = 없으면 설치하고, 서버형이면 기동 후 헬스체크 통과까지 기다립니다. 노드 이름 `all`은 병렬로 전 노드에 보냅니다.
+4. **로컬 런타임** (PC마다, 사용자 로그인 세션에서) — 설정 예:
+   ```yaml
+   gateway: https://gw.corp:8700
+   gateway_token_file: alice.token        # 이 파일 기준 상대 경로
+   # gateway_ca: corp-ca.pem              # 사내 CA를 쓸 때
+   port: 8800
+   allowed_paths: ['C:\Users\alice\Downloads', 'D:\work']   # 에이전트가 볼 수 있는 폴더
+   capabilities:                          # allow | ask | deny (기본값은 fleet/protocol.py)
+     read_file: ask
+     screenshot: deny
+   ```
+   ```
+   python -m fleet.local_runtime --config local.yaml --root C:\Users\alice\.fleet
+   ```
+   항상 `127.0.0.1`에만 열리고, `<root>\local-token.txt`의 로컬 토큰이 있어야 쓸 수 있습니다.
+5. **사용**
+   ```
+   python -m fleet.client --token-file C:\Users\alice\.fleet\local-token.txt agents
+   python -m fleet.client --token-file ... ask pc-doctor "디스크가 왜 꽉 찼어?"
+   python -m fleet.client --token-file ... ask doc-summarizer "요약해줘" --file report.txt
+   ```
+   동의가 필요한 순간에는 `? ... allow? [y/N]`로 묻습니다. `--yes`/`--no`로 미리 답할 수도 있습니다.
 
-## 카탈로그 형식
+## 에이전트 형태 (catalog `interface.type`)
 
-```yaml
-repo_base: https://repo.corp.example/llm-tools/     # 패키지는 여기서만 받음
-tools:
-  - id: llama-server                                 # 예시입니다. 값은 실제 배포본에 맞춰 채우세요.
-    version: "1.0.0"
-    requires_approval: true                          # 설치 전 운영자 승인 요구
-    package:
-      file: llama-server-1.0.0.zip                   # 경로·URL 불가, 파일 이름만
-      sha256: <배포본의 SHA-256 64자>
-      signer: "Example Corp"                         # 지정 시 Authenticode 서명 주체 확인(Windows)
-    install:
-      type: zip                                      # zip | file | msi | inno | nsis | winget
-      verify_file: llama-server.exe                  # zip일 때 서명을 확인할 파일
-    interface:
-      type: openai-http                              # openai-http(서버형) | cli(1회 실행형)
-      command: ["{install_dir}/llama-server.exe", "--port", "{port}", "-c", "{ctx}"]
-      model: default
-      health_path: /health
-    params:
-      ctx: {type: int, default: 4096, min: 512, max: 32768}
-```
+| 형태 | 동작 | 실행 위치 |
+|---|---|---|
+| `cli` | 요청마다 프로세스 실행, 프롬프트는 stdin 또는 인자, stdout이 답 | 서버·PC |
+| `openai-http` | 상주 서버를 띄워 두고 `/v1/chat/completions`로 중계 | 서버·PC |
+| `stdio-agent` | 요청마다 프로세스 실행, JSON 줄 프로토콜로 **작업 중 PC 정보 요청 가능** | 서버 |
+| `claude` | 게이트웨이 내장. Claude(`claude-opus-5-5`)가 선언된 PC 기능을 도구로 씀 | 서버 |
 
-- `command`는 **argv 리스트**입니다. 셸을 거치지 않고, 템플릿 한 항목이 인자 하나가 됩니다.
-- 요청이 채울 수 있는 값은 `params`에 선언된 것뿐이고, `str` 파라미터는 `pattern`이나 `choices`가 필수입니다.
-- `demo/publish.py`가 배포 단계의 예시입니다(패키징하면서 SHA-256을 계산해 카탈로그에 기록).
+기존 `.exe`가 작업 중 PC 정보를 요청하게 하려면 `stdio-agent` 프로토콜(stdin/stdout JSON 줄)을 말하게 하면 됩니다.
+형식은 `fleet/adapters.py`의 `StdioAgentSession` 주석에, 예시는 `demo/agents/pc-doctor/pc_doctor.py`에 있습니다.
 
 ## A2A를 어떻게 썼나
 
-| A2A 개념 | 여기서의 쓰임 |
+| A2A 요소 | 쓰임 |
 |---|---|
-| Agent Card (`/.well-known/agent-card.json`) | 노드 주소, 인증 방식(Bearer), 스킬 = 수명주기 동작 8개 + 카탈로그 도구별 1개 |
-| Message + DataPart | 요청 본문 `{"action": "ensure", "tool": "...", "params": {...}}` |
-| Task + 상태 스트림(SSE) | 설치·기동 진행 상황(`working` 메시지), 실패는 `failed`, 카탈로그 밖 요청은 `rejected` |
-| `input-required` | 승인이 필요한 설치는 여기서 멈추고, 같은 Task에 `{"approve": true}`가 와야 진행 |
-| Artifact | 결과는 `result`(데이터), 도구 응답은 `output`(텍스트 청크 스트림) |
-| CancelTask | 승인 대기 중인 작업 취소. 다운로드 중 취소는 취소 플래그로 중단(설치기 단위로만 테스트) |
+| Agent Card | 에이전트마다 하나. 게이트웨이 `/agents/<id>/`, 로컬 런타임도 같은 경로로 미러링 |
+| Message (텍스트 + 파일 + 데이터) | 요청 본문, 첨부(①), 파라미터 |
+| Task 상태 스트림 (SSE) | 진행 상황, 결과 텍스트 청크 |
+| `input-required` | ② 서버 에이전트의 PC 정보 요청, PC 쪽 사용자 동의, ③ 설치 동의 |
+| 확장(extension), `required: true` | PC 정보를 요청하는 에이전트는 확장 `urn:a2a-fleet:client-capabilities:v1`을 필수로 선언 → 로컬 런타임을 거치지 않은 호출은 SDK가 거절 |
+
+PC 정보 요청은 PC가 먼저 연 연결 위로 오므로 **PC에 들어오는 연결이 필요 없습니다**(방화벽·NAT 뒤에서도 동작).
+요청·응답 형식은 `fleet/protocol.py` 주석에 있습니다. 이 확장은 A2A 표준이 아니라 이 프로토타입의 자체 규약입니다.
 
 ## 보안 모델
 
-이 구조는 원격 실행 통로이므로 권한을 노드 쪽 카탈로그에 묶었습니다.
-
-- 중앙(그리고 LLM)은 **도구 ID와 선언된 파라미터만** 보낼 수 있습니다. URL·경로·명령줄은 요청에 넣어도 무시되거나 거부됩니다.
-- 패키지는 `repo_base` + 파일 이름으로만 받고(리다이렉트 차단), **SHA-256이 카탈로그와 일치해야** 풀거나 실행합니다.
-- zip 내부 경로가 설치 디렉터리를 벗어나면 거부합니다.
-- 카드 외 모든 요청은 Bearer 토큰이 필요하고, 평문 HTTP로 외부에 바인딩하는 것은 기본 거부입니다.
-- 승인은 **자동화(LLM)가 임의로 설치하는 것**을 막는 장치입니다. 토큰을 가진 중앙이 탈취되면 승인도 대신 보낼 수 있으니, 그 위협은 mTLS/네트워크 분리로 막아야 합니다.
-
-## LLM 계층 (`ask`)
-
-`fleet/llm_agent.py`는 Claude(`claude-opus-5-5`)가 `get_catalog / get_status / ensure_tool / stop_tool / invoke_tool`
-다섯 함수를 골라 쓰는 수동 도구 루프입니다. 삭제(uninstall)는 LLM에 주지 않았습니다.
-인증은 `ant auth login` 또는 `ANTHROPIC_API_KEY`. 안전 분류기가 요청을 거절하면 서버가 권장 대체 모델로 재시도하도록
-`fallbacks="default"`(베타)를 켜 두었습니다.
+- **PC 정보 공개는 PC가 결정합니다.** 게이트웨이(그리고 그 위의 LLM)가 무엇을 요청하든 로컬 런타임이 다시 확인합니다.
+  - 알 수 없는 기능이나 그 에이전트가 카탈로그에 선언하지 않은 기능은 거절합니다(게이트웨이와 PC가 각각 확인).
+  - PC 정책에서 꺼진 기능(`deny`)은 거절합니다.
+  - `allowed_paths` 밖의 경로는 거절합니다. `..`와 심볼릭 링크는 경로를 풀어서 확인합니다.
+  - `ask` 기능은 사용자에게 묻고, 범위 밖 요청은 묻기 전에 거절합니다.
+- **PC 설치는 항상 사용자 동의가 필요합니다.** 카탈로그는 게이트웨이에서 오므로 카탈로그 설정과 무관하게 로컬 런타임이 강제합니다.
+  패키지는 SHA-256이 맞아야 풀거나 실행합니다.
+- **모든 결정은 PC의 감사 로그에 남습니다** (`<root>/audit.jsonl`): 무엇을, 누가 요청했고, 허용·승인·거절 여부와 보낸 바이트 수.
+- **인증**: 게이트웨이는 사용자별 토큰(파일에는 해시만), 에이전트별 `allowed_users`. 로컬 런타임은 loopback 전용 + 로컬 토큰.
+  게이트웨이를 평문 HTTP로 외부에 여는 것은 기본 거부입니다.
+- **대기 시간 제한**: PC 응답을 기다리는 서버 에이전트는 `--park-timeout`(기본 300초) 후 종료되고 작업 파일도 지워집니다.
+  PC 쪽 취소는 서버 쪽 작업까지 취소하고, 게이트웨이 종료 시 대기 중인 에이전트도 모두 내립니다.
+- **①②는 데이터가 PC 밖으로 나갑니다.** 이것이 문제인 에이전트는 ③(PC 실행)으로 돌리세요.
 
 ## 검증 범위
 
 | 항목 | 상태 |
 |---|---|
-| 설치(zip)·해시 검증·기동·헬스체크·스트리밍 호출·중지·삭제·승인·취소·인증 | Linux에서 실행해 확인 (데모 + 테스트) |
-| Windows에서의 동작 전반 (`taskkill` 트리 종료, 경로 처리 등) | **미검증** — 코드는 분기해 두었으나 Windows에서 돌려보지 못함 |
-| `msi` / `inno` / `nsis` / `winget` 설치, Authenticode 서명 확인 | **미검증** — 명령줄 구성만 단위 테스트, 실제 실행은 안 해봄 |
-| `ask`의 실제 Claude API 호출 | **미검증** — 자격증명이 없어 대역 클라이언트로 루프·도구 실행·승인 경로만 테스트 |
+| ①②③ 전 흐름, 정책·범위·동의·감사, 우회 호출 거절, 접근 제한, 대기 시간 제한, 취소, 종료 정리 | Linux에서 실행해 확인 (데모 + 테스트 60개) |
+| 각 보호 장치(선언 확인 ×2, 범위, 정책 거부, 설치 동의, 필수 확장, 대기 만료) | 하나씩 제거한 사본에서 해당 테스트가 실패함을 확인 |
+| `pc-assistant`(Claude)의 일시정지·재개 루프 | 대역 클라이언트로만 확인 — **실제 Claude API 호출은 미검증** |
+| Windows 전반 (경로, 프로세스 트리 종료, cp949 파이프 등) | **미검증** — 코드는 분기해 두었으나 Windows에서 실행하지 못함 |
+| `screenshot` (PowerShell), `msi`/`inno`/`nsis`/`winget` 설치, Authenticode 확인 | **미검증** — Windows 전용 코드, 실행해보지 못함 |
+
+## 운영 시 유의점
+
+- **로컬 런타임은 Windows 서비스가 아니라 사용자 세션에서 실행하세요**(로그온 작업이나 트레이 앱). 서비스(세션 0)에서는
+  사용자의 화면을 캡처할 수 없고, 사용자 프로필 폴더의 권한도 달라집니다.
+- PC가 새 에이전트를 받아오려면 로컬 런타임이 게이트웨이 목록을 다시 읽어야 합니다. 처음 보는 에이전트를 요청하거나 목록을 조회할 때
+  자동으로 갱신합니다(최소 5초 간격).
 
 ## 아직 없는 것
 
-- MCP(stdio) 서버형·GUI 전용 exe 어댑터, CLI 도구의 토큰 단위 스트리밍(지금은 종료 후 한 번에 반환)
-- mTLS, 노드별 권한 분리, 카탈로그 서명 배포(지금은 노드의 로컬 파일을 신뢰)
-- 노드가 먼저 밖으로 연결하는 릴레이(지금은 중앙 → 노드 방향 접속이 가능해야 함)
-- 노드 에이전트 재시작 시 실행 중이던 도구 인계(종료 시 자신이 띄운 도구를 모두 내림), Task 영속화, 푸시 알림
-- `msi`/`inno`/`nsis`/`winget`로 설치한 도구의 삭제
-- 노드 에이전트 자체의 최초 배포(A2A 밖의 일: Intune/SCCM/GPO 등)와 Windows 서비스 등록
+- MCP 서버 어댑터 (MCP 도구를 `claude` 에이전트의 도구로 붙이는 방식이 자연스러운 다음 단계)
+- 사내 SSO(OIDC) 연동 — 지금은 게이트웨이가 발급한 토큰
+- 작업 저장소 영속화(지금은 메모리), 게이트웨이 다중 인스턴스
+- 장치 조회 같은 추가 PC 기능 — `fleet/protocol.py`에 명세 하나, `fleet/capabilities.py`에 함수 하나를 추가하면 됨
+- 카탈로그 서명 배포, 로컬 런타임 자체의 설치·자동 시작 등록

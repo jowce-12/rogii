@@ -1,4 +1,4 @@
-"""Fetches a catalog package, verifies it, and installs it into the node's tool root.
+"""Fetches a catalog package, verifies it, and installs it under the host's root.
 
 Nothing is unpacked or executed before its SHA-256 matches the catalog. The zip
 and single-file paths work on any OS. The msi / inno / nsis / winget paths and
@@ -23,7 +23,7 @@ from urllib.request import url2pathname
 
 import httpx
 
-from fleet.catalog import Catalog, Tool
+from fleet.catalog import AgentSpec, Catalog
 
 
 Progress = Callable[[str], None]
@@ -43,14 +43,14 @@ class Cancelled(InstallError):
     """The requesting task was cancelled while the install was running."""
 
 
-def install_dir_for(root: Path, tool: Tool) -> Path:
-    """Where a tool version lives under the node's root."""
-    return root / 'tools' / tool.id / tool.version
+def install_dir_for(root: Path, tool: AgentSpec) -> Path:
+    """Where an agent version lives under the host's root."""
+    return root / 'agents' / tool.id / tool.version
 
 
 def fetch(
     catalog: Catalog,
-    tool: Tool,
+    tool: AgentSpec,
     dest: Path,
     progress: Progress,
     cancel: threading.Event,
@@ -58,7 +58,7 @@ def fetch(
     """Downloads the tool's package to `dest` and checks its SHA-256.
 
     The URL is always `repo_base` + the catalog's file name, so a request cannot
-    point the node at any other host or path.
+    point the host at any other host or path.
     """
     assert tool.package_file and tool.sha256
     url = catalog.repo_base + tool.package_file
@@ -189,7 +189,7 @@ def verify_authenticode(path: Path, expected_signer: str) -> None:
         )
 
 
-def installer_argv(tool: Tool, package: Path | None, target: Path) -> list[str]:
+def installer_argv(tool: AgentSpec, package: Path | None, target: Path) -> list[str]:
     """The unattended command line for a Windows installer package."""
     extra = [arg.replace('{install_dir}', str(target)) for arg in tool.install_args]
     if tool.install_type == 'winget':
@@ -214,7 +214,7 @@ def installer_argv(tool: Tool, package: Path | None, target: Path) -> list[str]:
     raise InstallError(f'no installer command for type {tool.install_type!r}')
 
 
-def _run_installer(tool: Tool, package: Path | None, target: Path, progress: Progress) -> None:
+def _run_installer(tool: AgentSpec, package: Path | None, target: Path, progress: Progress) -> None:
     if os.name != 'nt':
         raise InstallError(f'install type {tool.install_type!r} only runs on Windows')
     argv = installer_argv(tool, package, target)
@@ -233,7 +233,7 @@ def _run_installer(tool: Tool, package: Path | None, target: Path, progress: Pro
 
 def install(
     catalog: Catalog,
-    tool: Tool,
+    tool: AgentSpec,
     root: Path,
     progress: Progress,
     cancel: threading.Event,
@@ -284,13 +284,13 @@ def install(
     return target
 
 
-def uninstall(tool: Tool, root: Path) -> None:
-    """Removes a tool that this node unpacked itself."""
+def uninstall(tool: AgentSpec, root: Path) -> None:
+    """Removes an agent that this host unpacked itself."""
     if tool.install_type not in ('zip', 'file'):
         raise InstallError(
             f'uninstall is not implemented for install type {tool.install_type!r}'
         )
-    tools_root = (root / 'tools').resolve()
+    tools_root = (root / 'agents').resolve()
     target = install_dir_for(root, tool).resolve()
     if tools_root not in target.parents:
         raise InstallError('refusing to remove a path outside the tool root')

@@ -1,4 +1,4 @@
-"""The catalog is the allowlist, so its validation is the first line of defence."""
+"""The catalog is the allowlist of what can be installed and run anywhere, so its checks come first."""
 
 from __future__ import annotations
 
@@ -9,101 +9,143 @@ import pytest
 from fleet.catalog import CatalogError, parse_catalog
 
 
-BASE = {
-    'repo_base': 'https://repo.example.internal/tools/',
-    'tools': [
-        {
-            'id': 'server-tool',
-            'version': '1.2.3',
-            'package': {'file': 'server-tool-1.2.3.zip', 'sha256': 'a' * 64},
-            'install': {'type': 'zip'},
-            'interface': {
-                'type': 'openai-http',
-                'command': ['{install_dir}/tool.exe', '--port', '{port}', '--ctx', '{ctx}', '--model', '{model}'],
-                'model': '{model}',
-            },
-            'params': {
-                'ctx': {'type': 'int', 'default': 4096, 'min': 256, 'max': 32768},
-                'model': {'type': 'str', 'choices': ['small', 'large'], 'default': 'small'},
-            },
-        }
-    ],
+SERVER = {
+    'id': 'server-agent',
+    'version': '1.2.3',
+    'runs_on': 'server',
+    'package': {'file': 'server-agent-1.2.3.zip', 'sha256': 'a' * 64},
+    'install': {'type': 'zip'},
+    'interface': {
+        'type': 'openai-http',
+        'command': ['{install_dir}/agent.exe', '--port', '{port}', '--ctx', '{ctx}', '--model', '{model}'],
+        'model': '{model}',
+    },
+    'params': {
+        'ctx': {'type': 'int', 'default': 4096, 'min': 256, 'max': 32768},
+        'model': {'type': 'str', 'choices': ['small', 'large'], 'default': 'small'},
+    },
+}
+CLI = {
+    'id': 'cli-agent',
+    'version': '1.0',
+    'runs_on': 'client',
+    'package': {'file': 'cli.zip', 'sha256': 'b' * 64},
+    'install': {'type': 'zip'},
+    'interface': {'type': 'cli', 'command': ['{install_dir}/t.exe', '--level={level}']},
+    'params': {'level': {'type': 'int', 'default': 1, 'min': 1, 'max': 3}},
+    'allowed_users': ['alice'],
+}
+ASKER = {
+    'id': 'asker',
+    'version': '1.0',
+    'runs_on': 'server',
+    'package': {'file': 'asker.zip', 'sha256': 'c' * 64},
+    'install': {'type': 'zip'},
+    'interface': {'type': 'stdio-agent', 'command': ['{install_dir}/asker.exe']},
+    'client_capabilities': ['list_dir', 'read_file'],
+}
+CLAUDE = {
+    'id': 'helper',
+    'version': '1.0',
+    'runs_on': 'server',
+    'install': {'type': 'builtin'},
+    'interface': {'type': 'claude'},
+    'client_capabilities': ['system_info'],
 }
 
 
-def variant(**changes):
-    raw = copy.deepcopy(BASE)
-    tool = raw['tools'][0]
-    for path, value in changes.items():
-        target = tool
-        *parents, leaf = path.split('__')
-        for key in parents:
-            target = target[key]
-        target[leaf] = value
+def catalog(*agents, **overrides):
+    raw = {'repo_base': 'https://repo.example.internal/agents/', 'agents': [copy.deepcopy(a) for a in agents]}
+    raw.update(overrides)
     return raw
 
 
+def changed(agent, **changes):
+    agent = copy.deepcopy(agent)
+    for path, value in changes.items():
+        target = agent
+        *parents, leaf = path.split('__')
+        for key in parents:
+            target = target.setdefault(key, {})
+        target[leaf] = value
+    return agent
+
+
 def test_valid_catalog_renders_one_argument_per_template_item():
-    tool = parse_catalog(BASE).get('server-tool')
-    values = tool.resolve_params({'ctx': 8192.0, 'model': 'large'})  # numbers arrive as doubles over A2A
-    assert values == {'ctx': 8192, 'model': 'large'}
-    argv = tool.render_command({**values, 'install_dir': 'C:/fleet/tools/x', 'port': 5000})
-    assert argv == ['C:/fleet/tools/x/tool.exe', '--port', '5000', '--ctx', '8192', '--model', 'large']
-    assert tool.render_model(values) == 'large'
+    parsed = parse_catalog(catalog(SERVER, CLI, ASKER, CLAUDE))
+    server = parsed.get('server-agent')
+    values = server.resolve_params(None)
+    argv = server.render_command({**values, 'install_dir': 'C:/fleet/agents/x', 'port': 5000})
+    assert argv == ['C:/fleet/agents/x/agent.exe', '--port', '5000', '--ctx', '4096', '--model', 'small']
+    assert parsed.get('helper').model == 'claude-opus-5-5'
+    assert parsed.get('asker').client_capabilities == ('list_dir', 'read_file')
+    cli = parsed.get('cli-agent')
+    assert cli.resolve_params({'level': 2.0}) == {'level': 2}  # numbers arrive as doubles over A2A
+
+
+def test_client_document_holds_only_client_agents_the_user_may_use():
+    parsed = parse_catalog(catalog(SERVER, CLI, ASKER))
+    assert [a['id'] for a in parsed.client_document('alice')['agents']] == ['cli-agent']
+    assert parse_catalog(parsed.client_document('alice')).get('cli-agent').runs_on == 'client'
+    assert parsed.client_document('bob')['agents'] == []
 
 
 @pytest.mark.parametrize(
-    ('changes', 'message'),
+    ('agent', 'message'),
     [
-        ({'interface__command': 'tool.exe --port {port}'}, 'list of strings'),
-        ({'interface__command': ['{install_dir}/tool.exe', '{port}', '{nope}']}, 'unknown placeholder'),
-        ({'interface__command': ['{install_dir}/tool.exe']}, 'must take {port}'),
-        ({'package__sha256': 'abc'}, 'sha256'),
-        ({'package__file': '../evil.zip'}, 'plain file name'),
-        ({'package__file': 'https://evil.example/x.zip'}, 'plain file name'),
-        ({'install__type': 'shell'}, 'install.type'),
-        ({'params__model': {'type': 'str', 'default': 'small'}}, '`pattern` or `choices`'),
-        ({'params__port': {'type': 'int', 'default': 1}}, 'reserved'),
-        ({'id': 'Bad Id'}, 'invalid tool id'),
+        (changed(SERVER, interface__command='agent.exe --port {port}'), 'list of strings'),
+        (changed(SERVER, interface__command=['{install_dir}/a.exe', '{port}', '{nope}']), 'unknown placeholder'),
+        (changed(SERVER, interface__command=['{install_dir}/a.exe']), 'must take {port}'),
+        (changed(SERVER, package__sha256='abc'), 'sha256'),
+        (changed(SERVER, package__file='../evil.zip'), 'plain file name'),
+        (changed(SERVER, install__type='shell'), 'install.type'),
+        (changed(SERVER, runs_on='cloud'), 'runs_on'),
+        (changed(SERVER, params__model={'type': 'str', 'default': 'small'}), '`pattern` or `choices`'),
+        (changed(SERVER, params__port={'type': 'int', 'default': 1}), 'reserved'),
+        (changed(ASKER, runs_on='client'), 'runs on the client must be'),
+        (changed(CLI, client_capabilities=['read_file']), 'only server agents'),
+        (changed(ASKER, client_capabilities=['format_disk']), 'unknown client capability'),
+        (changed(CLAUDE, install__type='zip'), 'builtin goes with interface claude'),
+        (changed(ASKER, install__type='builtin'), 'builtin goes with interface claude'),
+        (changed(CLAUDE, interface__command=['x']), 'has no command'),
+        (changed(CLI, allowed_users=['alice; drop']), 'allowed_users'),
+        (changed(SERVER, id='Bad Id'), 'invalid agent id'),
     ],
 )
-def test_malformed_catalog_is_rejected(changes, message):
+def test_malformed_catalog_is_rejected(agent, message):
     with pytest.raises(CatalogError, match=message):
-        parse_catalog(variant(**changes))
+        parse_catalog(catalog(agent))
 
 
 @pytest.mark.parametrize(
     ('given', 'message'),
     [
-        ({'model': 'huge'}, 'not one of'),
-        ({'ctx': 64}, 'below'),
-        ({'ctx': 4096.5}, 'expected int'),
-        ({'ctx': True}, 'expected int'),
+        ({'level': 9}, 'above'),
+        ({'level': 1.5}, 'expected int'),
+        ({'level': True}, 'expected int'),
         ({'cmd': 'calc.exe'}, 'no parameter'),
     ],
 )
 def test_request_parameters_outside_the_spec_are_rejected(given, message):
-    tool = parse_catalog(BASE).get('server-tool')
     with pytest.raises(CatalogError, match=message):
-        tool.resolve_params(given)
+        parse_catalog(catalog(CLI)).get('cli-agent').resolve_params(given)
 
 
-def test_unknown_tool_is_rejected():
+def test_a_shared_server_process_takes_no_parameters_per_request():
+    with pytest.raises(CatalogError, match='no parameters per request'):
+        parse_catalog(catalog(SERVER)).get('server-agent').resolve_params({'model': 'large'})
+
+
+def test_unknown_agent_is_rejected():
     with pytest.raises(CatalogError, match='not in the catalog'):
-        parse_catalog(BASE).get('notepad')
+        parse_catalog(catalog(SERVER)).get('notepad')
 
 
 def test_prompt_as_argument_must_stand_alone():
-    cli = {
-        'id': 'cli-tool',
-        'version': '1.0',
-        'package': {'file': 'cli.zip', 'sha256': 'b' * 64},
-        'install': {'type': 'zip'},
-        'interface': {'type': 'cli', 'prompt_via': 'arg', 'command': ['{install_dir}/t.exe', '--prompt={prompt}']},
-    }
+    agent = changed(CLI, interface={'type': 'cli', 'prompt_via': 'arg', 'command': ['{install_dir}/t.exe', '--p={prompt}']})
+    agent.pop('params')
     with pytest.raises(CatalogError, match='just {prompt}'):
-        parse_catalog({'repo_base': 'file:///srv/repo/', 'tools': [cli]})
-    cli['interface']['command'] = ['{install_dir}/t.exe', '-p', '{prompt}']
-    tool = parse_catalog({'repo_base': 'file:///srv/repo/', 'tools': [cli]}).get('cli-tool')
-    argv = tool.render_command({'install_dir': '/x', 'prompt': '--help; rm -rf /'})
-    assert argv == ['/x/t.exe', '-p', '--help; rm -rf /']
+        parse_catalog(catalog(agent))
+    agent['interface']['command'] = ['{install_dir}/t.exe', '-p', '{prompt}']
+    spec = parse_catalog(catalog(agent)).get('cli-agent')
+    assert spec.render_command({'install_dir': '/x', 'prompt': '--help; rm -rf /'}) == ['/x/t.exe', '-p', '--help; rm -rf /']

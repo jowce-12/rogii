@@ -25,7 +25,7 @@ def test_install_unpacks_a_verified_package(published):
 
 def test_tampered_package_is_not_installed(published):
     tool = published.catalog.get('echo-cli')
-    with open(published.work / 'repo' / tool.package_file, 'ab') as handle:
+    with open(published.repo / tool.package_file, 'ab') as handle:
         handle.write(b'tampered')
     with pytest.raises(InstallError, match='SHA-256 mismatch'):
         installer.install(published.catalog, tool, published.work / 'node', quiet, threading.Event())

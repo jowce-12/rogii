@@ -1,4 +1,4 @@
-"""End-to-end demo on one machine: a package repository, two node agents, and the central CLI.
+"""End-to-end demo on one machine: package repository, gateway, and one PC's local runtime.
 
     python demo/run_demo.py
 
@@ -8,6 +8,9 @@ stopped again when it finishes.
 
 from __future__ import annotations
 
+import hashlib
+import secrets
+import shutil
 import subprocess
 import sys
 import time
@@ -21,8 +24,7 @@ import yaml
 DEMO = Path(__file__).resolve().parent
 PROJECT = DEMO.parent
 WORK = DEMO / '_work'
-REPO_PORT = 8900
-NODES = {'pc-01': 8801, 'pc-02': 8802}
+REPO_PORT, GATEWAY_PORT, LOCAL_PORT = 8900, 8700, 8800
 
 sys.path.insert(0, str(PROJECT))
 from demo.publish import publish  # noqa: E402
@@ -32,7 +34,7 @@ def wait_for(url: str, timeout: float = 20.0) -> None:
     deadline = time.monotonic() + timeout
     while True:
         try:
-            if httpx.get(url, timeout=1.0, trust_env=False).status_code == 200:
+            if httpx.get(url, timeout=1.0, trust_env=False).status_code < 500:
                 return
         except httpx.HTTPError:
             pass
@@ -41,10 +43,12 @@ def wait_for(url: str, timeout: float = 20.0) -> None:
         time.sleep(0.2)
 
 
-def central(*args: str, expect_failure: bool = False) -> None:
-    print(f'\n$ fleet.central {" ".join(args)}', flush=True)
+def client(*args: str, runtime: str | None = None, token_file: Path | None = None, expect_failure: bool = False) -> None:
+    runtime = runtime or f'http://127.0.0.1:{LOCAL_PORT}'
+    token_file = token_file or WORK / 'alice-pc' / 'local-token.txt'
+    print(f'\n$ fleet.client {" ".join(args)}', flush=True)
     result = subprocess.run(
-        [sys.executable, '-m', 'fleet.central', '--nodes', str(WORK / 'nodes.yaml'), *args],
+        [sys.executable, '-m', 'fleet.client', '--runtime', runtime, '--token-file', str(token_file), *args],
         cwd=PROJECT,
         stdin=subprocess.DEVNULL,
         check=False,
@@ -53,58 +57,75 @@ def central(*args: str, expect_failure: bool = False) -> None:
         raise SystemExit(f'unexpected exit code {result.returncode} from: {" ".join(args)}')
 
 
+def prepare() -> None:
+    """Fresh work folder: users with tokens, the PC's shared folder, its local config."""
+    shutil.rmtree(WORK, ignore_errors=True)
+    WORK.mkdir()
+    users = {}
+    for name in ('alice', 'bob'):
+        token = secrets.token_urlsafe(32)
+        (WORK / f'{name}.token').write_text(token, encoding='utf-8')
+        users[name] = {'token_sha256': hashlib.sha256(token.encode()).hexdigest()}
+    (WORK / 'users.yaml').write_text(yaml.safe_dump({'users': users}), encoding='utf-8')
+
+    home = WORK / 'alice-home'
+    (home / 'Downloads').mkdir(parents=True)
+    (home / 'SyncLogs').mkdir(parents=True)
+    (home / 'Downloads' / 'big-installer.exe').write_bytes(b'\x00MZ' * 1_000_000)
+    lines = ''.join(f'2026-12-19 10:{n // 60 % 60:02d}:{n % 60:02d} upload failed, retrying ({n})\n' for n in range(40_000))
+    (home / 'SyncLogs' / 'sync.log').write_text(lines, encoding='utf-8')
+    (WORK / 'report.txt').write_text(
+        'Quarterly report\nRevenue grew in every region.\nRenewals drove revenue.\n', encoding='utf-8'
+    )
+    config = {
+        'gateway': f'http://127.0.0.1:{GATEWAY_PORT}',
+        'gateway_token_file': 'alice.token',
+        'port': LOCAL_PORT,
+        'allowed_paths': ['alice-home'],
+        'capabilities': {'read_file': 'ask', 'screenshot': 'deny'},
+    }
+    (WORK / 'alice-local.yaml').write_text(yaml.safe_dump(config), encoding='utf-8')
+
+
 def main() -> None:
-    WORK.mkdir(exist_ok=True)
+    prepare()
     catalog = publish(WORK, f'http://127.0.0.1:{REPO_PORT}/')
     processes: list[subprocess.Popen[bytes]] = []
-    try:
-        processes.append(
-            subprocess.Popen(
-                [sys.executable, '-m', 'http.server', str(REPO_PORT), '--bind', '127.0.0.1',
-                 '--directory', str(WORK / 'repo')],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            )  # fmt: skip
-        )
-        for name, port in NODES.items():
-            log = open(WORK / f'{name}.log', 'wb')  # noqa: SIM115 - handed to the child process
-            processes.append(
-                subprocess.Popen(
-                    [sys.executable, '-m', 'fleet.node_agent', '--catalog', str(catalog),
-                     '--root', str(WORK / name), '--name', name, '--port', str(port)],
-                    cwd=PROJECT, stdout=log, stderr=subprocess.STDOUT,
-                )  # fmt: skip
-            )
-            log.close()
-        wait_for(f'http://127.0.0.1:{REPO_PORT}/')
-        for port in NODES.values():
-            wait_for(f'http://127.0.0.1:{port}/.well-known/agent-card.json')
-        (WORK / 'nodes.yaml').write_text(
-            yaml.safe_dump(
-                {
-                    'nodes': {
-                        name: {'url': f'http://127.0.0.1:{port}', 'token_file': f'{name}/token.txt'}
-                        for name, port in NODES.items()
-                    }
-                }
-            ),
-            encoding='utf-8',
-        )
 
-        central('nodes')
-        central('status')
-        central('run', 'all', 'mini-llm', '-p', 'model=mini-7', '--yes')
-        central('invoke', 'pc-01', 'mini-llm', 'which node am I talking to?')
-        central('run', 'pc-02', 'echo-cli')
-        central('invoke', 'pc-02', 'echo-cli', 'hello from the central agent', '-p', 'upper=true')
-        central('status')
-        print('\n--- requests a node must refuse ---', flush=True)
-        central('install', 'pc-01', 'notepad', expect_failure=True)
-        central('start', 'pc-01', 'mini-llm', '-p', 'model=x --port 1', expect_failure=True)
-        central('invoke', 'pc-01', 'echo-cli', 'not installed here', expect_failure=True)
-        print('\n--- cleanup ---', flush=True)
-        central('stop', 'all', 'mini-llm')
-        central('uninstall', 'all', 'mini-llm')
-        central('status')
+    def start(name: str, *args: str) -> None:
+        log = open(WORK / f'{name}.log', 'wb')  # noqa: SIM115 - handed to the child process
+        processes.append(subprocess.Popen([sys.executable, *args], cwd=PROJECT, stdout=log, stderr=subprocess.STDOUT))
+        log.close()
+
+    try:
+        start('repo', '-m', 'http.server', str(REPO_PORT), '--bind', '127.0.0.1', '--directory', str(WORK / 'repo'))
+        start('gateway', '-m', 'fleet.gateway', '--catalog', str(catalog), '--users', str(WORK / 'users.yaml'),
+              '--root', str(WORK / 'gateway'), '--port', str(GATEWAY_PORT))  # fmt: skip
+        wait_for(f'http://127.0.0.1:{REPO_PORT}/')
+        wait_for(f'http://127.0.0.1:{GATEWAY_PORT}/agents')
+        start('alice-pc', '-m', 'fleet.local_runtime', '--config', str(WORK / 'alice-local.yaml'),
+              '--root', str(WORK / 'alice-pc'))  # fmt: skip
+        wait_for(f'http://127.0.0.1:{LOCAL_PORT}/agents')
+
+        print('\n=== the agents alice can use, wherever they run ===', flush=True)
+        client('agents')
+        print('\n=== a server agent looks at alice\'s PC; reading a file needs her yes ===', flush=True)
+        client('ask', 'pc-doctor', 'Why is my disk full?', '--yes')
+        client('ask', 'pc-doctor', 'Why is my disk full?', '--no')
+        print('\n=== a server agent that only sees what alice attaches ===', flush=True)
+        client('ask', 'doc-summarizer', 'Summarize this report', '--file', str(WORK / 'report.txt'))
+        print('\n=== a shared LLM server on the gateway ===', flush=True)
+        client('ask', 'mini-llm', 'hello from alice')
+        print('\n=== an agent that runs on the PC itself, installed only with her yes ===', flush=True)
+        client('ask', 'echo-cli', 'hello from this PC', '-p', 'upper=true', '--no', expect_failure=True)
+        client('ask', 'echo-cli', 'hello from this PC', '-p', 'upper=true', '--yes')
+        print('\n=== what must be refused ===', flush=True)
+        client('ask', 'pc-doctor', 'disk?', runtime=f'http://127.0.0.1:{GATEWAY_PORT}',
+               token_file=WORK / 'alice.token', expect_failure=True)  # fmt: skip
+        client('ask', 'mini-llm', 'hi', runtime=f'http://127.0.0.1:{GATEWAY_PORT}',
+               token_file=WORK / 'bob.token', expect_failure=True)  # fmt: skip
+        print('\n=== audit log on alice\'s PC ===', flush=True)
+        print((WORK / 'alice-pc' / 'audit.jsonl').read_text(encoding='utf-8'), end='')
         print('\ndemo finished', flush=True)
     finally:
         for process in reversed(processes):
