@@ -134,12 +134,14 @@ def main() -> None:
         print('\n=== Claude with an MCP server on the gateway, and alice\'s files with her consent ===', flush=True)
         if args.with_claude:
             client('ask', 'db-helper', question, '--yes')
+            client('ask', 'db-helper', 'Which of those was the most severe, and is it fixed?', '--continue', '--yes')
             client('ask', 'pc-assistant', 'What takes the most space in my shared folders?', '--yes')
         else:
             print('(skipped: run with --with-claude once the gateway has Claude credentials)', flush=True)
         print('\n=== the same with GLM-5.3 through the pi agent ===', flush=True)
         if args.with_glm:
             client('ask', 'db-helper-glm', question, '--yes')
+            client('ask', 'db-helper-glm', 'Which of those was the most severe, and is it fixed?', '--continue', '--yes')
         else:
             print('(skipped: run with --with-glm once pi is installed and ZAI_API_KEY is set)', flush=True)
         print('\n=== what must be refused ===', flush=True)

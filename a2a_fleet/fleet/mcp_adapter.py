@@ -1,8 +1,13 @@
-"""MCP servers as tool sources for `claude` agents on the gateway.
+"""MCP servers as tool sources for `claude` and `pi` agents on the gateway.
 
 Each `mcp` catalog entry is installed like any other package, started on first
-use, and kept running; every Claude session that may use it shares the one
+use, and kept running; every session that may use it shares the one
 connection. If the server process dies, the next use starts it again.
+
+Claude sessions call the pool directly. pi runs as its own process, so the
+pool is also served to it over streamable HTTP on a loopback-only port
+(`McpHttpProxy`); each conversation gets a token that opens only the servers
+its user may use.
 """
 
 from __future__ import annotations
@@ -10,17 +15,25 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import hashlib
 import json
 import logging
+import secrets
+import socket
 import threading
 
 from dataclasses import dataclass, field
 from typing import Any
 
 import mcp.types as mcp_types
+import uvicorn
 
 from mcp import ClientSession, ConnectionClosedError, MCPError, StdioServerParameters
 from mcp.client.stdio import stdio_client
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
+from starlette.routing import Route
 
 from fleet.installer import Progress
 from fleet.runtime import AgentHost
@@ -108,6 +121,8 @@ class McpServer:
         self._task: asyncio.Task[None] | None = None
         self.session: ClientSession | None = None
         self.tools: list[McpTool] = []
+        self.raw_tools: list[dict[str, Any]] = []  # as the server published them, for the HTTP proxy
+        self.instructions: str | None = None
         self.error: BaseException | None = None
 
     @property
@@ -134,7 +149,8 @@ class McpServer:
                     stdio_client(self._params, errlog=errlog) as (read, write),
                     ClientSession(read, write, read_timeout_seconds=self._timeout) as session,
                 ):
-                    await session.initialize()
+                    initialized = await session.initialize()
+                    self.instructions = getattr(initialized, 'instructions', None)
                     self.tools = await self._list_tools(session)
                     self.session = session
                     self._ready.set()
@@ -154,6 +170,7 @@ class McpServer:
         while True:
             params = mcp_types.PaginatedRequestParams(cursor=cursor) if cursor else None
             page = await session.list_tools(params=params)
+            self.raw_tools += [tool.model_dump(mode='json', by_alias=True, exclude_none=True) for tool in page.tools]
             tools += [
                 McpTool(self.agent_id, tool.name, tool.description or tool.title or tool.name, dict(tool.input_schema))
                 for tool in page.tools
@@ -162,20 +179,22 @@ class McpServer:
             if not cursor:
                 return tools
 
-    async def call(self, name: str, arguments: dict[str, Any]) -> McpResult:
-        """Calls one tool. Protocol errors come back as error results; a dead connection raises."""
+    async def call(self, name: str, arguments: dict[str, Any]) -> Any:
+        """Calls one tool and returns the server's result as is, or an error message (str).
+
+        A dead connection raises `McpUnavailable` so the pool can start the server again.
+        """
         session = self.session
         if session is None:
             raise McpUnavailable(f'{self.agent_id} is not running')
         try:
-            result = await asyncio.wait_for(session.call_tool(name, arguments), self._timeout + 5)
+            return await asyncio.wait_for(session.call_tool(name, arguments), self._timeout + 5)
         except TimeoutError:
-            return McpResult.error(f'{self.agent_id}.{name} did not answer within {self._timeout:g}s')
+            return f'{self.agent_id}.{name} did not answer within {self._timeout:g}s'
         except ConnectionClosedError as exc:
             raise McpUnavailable(f'{self.agent_id} closed the connection: {exc}') from exc
         except MCPError as exc:
-            return McpResult.error(f'{self.agent_id}.{name} failed: {exc}')
-        return McpResult.from_call(result)
+            return f'{self.agent_id}.{name} failed: {exc}'
 
     async def stop(self) -> None:
         """Ends the session, which stops the server process."""
@@ -219,23 +238,36 @@ class McpPool:
         """The tools of an MCP server, starting (and if needed installing) it first."""
         return list((await self._server(agent_id, progress)).tools)
 
+    async def describe(self, agent_id: str) -> tuple[list[dict[str, Any]], str | None]:
+        """The server's tools as it published them, and its instructions."""
+        server = await self._server(agent_id, lambda _text: None)
+        return list(server.raw_tools), server.instructions
+
     async def call(self, tool: McpTool, arguments: dict[str, Any]) -> McpResult:
-        """Calls a tool, starting its server again once if the connection had died."""
+        """Calls a tool for a Claude session."""
+        result = await self.call_raw(tool.server, tool.name, arguments)
+        return McpResult.error(result) if isinstance(result, str) else McpResult.from_call(result)
+
+    async def call_raw(self, server_id: str, name: str, arguments: dict[str, Any]) -> Any:
+        """Calls a tool, starting its server again once if the connection had died.
+
+        Returns the server's result, or an error message (str).
+        """
         failure: McpUnavailable | None = None
         for _ in range(2):
             try:
-                server = await self._server(tool.server, lambda _text: None)
+                server = await self._server(server_id, lambda _text: None)
             except McpUnavailable as exc:
-                return McpResult.error(str(exc))
+                return str(exc)
             try:
-                return await server.call(tool.name, arguments)
+                return await server.call(name, arguments)
             except McpUnavailable as exc:
                 # The process is gone but its session object is not: drop it so the
                 # next attempt starts a fresh server instead of reusing the dead one.
                 failure = exc
                 logger.warning('%s; starting it again', exc)
-                await self._discard(tool.server, server)
-        return McpResult.error(str(failure))
+                await self._discard(server_id, server)
+        return str(failure)
 
     async def _discard(self, agent_id: str, server: McpServer) -> None:
         async with self._locks.setdefault(agent_id, asyncio.Lock()):
@@ -248,3 +280,133 @@ class McpPool:
         for server in list(self._servers.values()):
             await server.stop()
         self._servers.clear()
+
+
+# Revisions of MCP whose initialize handshake this proxy answers. The proxy only
+# offers tools, so the differences between them do not matter here.
+PROXY_PROTOCOL_VERSIONS = ('2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05')
+
+
+class _QuietServer(uvicorn.Server):
+    """A uvicorn server that leaves signal handling to the process's main server."""
+
+    def capture_signals(self) -> contextlib.AbstractContextManager[None]:  # type: ignore[override]
+        return contextlib.nullcontext()
+
+
+class McpHttpProxy:
+    """The pool's MCP servers over streamable HTTP, on 127.0.0.1 only, for pi runs.
+
+    A minimal server side of the protocol: initialize, ping, tools/list and
+    tools/call, answered with plain JSON (no server-initiated messages). Every
+    request must carry the bearer token of a grant, and a grant opens only the
+    servers it was issued for.
+    """
+
+    def __init__(self, pool: McpPool) -> None:
+        self._pool = pool
+        self._grants: dict[str, frozenset[str]] = {}  # token digest -> servers
+        self._server: _QuietServer | None = None
+        self._task: asyncio.Task[None] | None = None
+        self.port: int | None = None
+
+    def grant(self, servers: list[str]) -> str:
+        """A new token that opens `servers`."""
+        token = secrets.token_urlsafe(32)
+        self._grants[hashlib.sha256(token.encode()).hexdigest()] = frozenset(servers)
+        return token
+
+    def revoke(self, token: str) -> None:
+        """Closes a token for good."""
+        self._grants.pop(hashlib.sha256(token.encode()).hexdigest(), None)
+
+    def url(self, server_id: str) -> str:
+        """Where a granted run reaches one server."""
+        assert self.port is not None, 'proxy not started'
+        return f'http://127.0.0.1:{self.port}/mcp/{server_id}'
+
+    async def start(self) -> None:
+        """Starts serving on a free loopback port (idempotent)."""
+        if self._task is not None:
+            return
+        sock = socket.socket()
+        sock.bind(('127.0.0.1', 0))
+        self.port = sock.getsockname()[1]
+        app = Starlette(routes=[Route('/mcp/{server}', self._handle, methods=['POST', 'GET', 'DELETE'])])
+        config = uvicorn.Config(app, lifespan='off', log_level='warning')
+        self._server = _QuietServer(config)
+        self._task = asyncio.get_running_loop().create_task(self._server.serve(sockets=[sock]))
+        while not self._server.started:
+            if self._task.done():
+                self._task.result()
+            await asyncio.sleep(0.01)
+
+    async def stop(self) -> None:
+        """Stops serving."""
+        if self._server is not None and self._task is not None:
+            self._server.should_exit = True
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._task
+        self._server = self._task = None
+
+    async def _handle(self, request: Request) -> Response:
+        header = request.headers.get('authorization', '')
+        token = header[7:].strip() if header[:7].lower() == 'bearer ' else ''
+        allowed = self._grants.get(hashlib.sha256(token.encode()).hexdigest()) if token else None
+        if allowed is None:
+            return JSONResponse({'error': 'missing or invalid token'}, status_code=401)
+        server_id = request.path_params['server']
+        if server_id not in allowed:
+            return JSONResponse({'error': f'no access to {server_id}'}, status_code=403)
+        if request.method != 'POST':
+            return Response(status_code=405)  # no server-initiated stream, no sessions to end
+        try:
+            body = json.loads(await request.body())
+        except ValueError:
+            return JSONResponse({'jsonrpc': '2.0', 'id': None, 'error': {'code': -32700, 'message': 'parse error'}})
+        if isinstance(body, list):
+            answers = [answer for item in body if (answer := await self._answer(server_id, item)) is not None]
+            return JSONResponse(answers) if answers else Response(status_code=202)
+        answer = await self._answer(server_id, body)
+        return JSONResponse(answer) if answer is not None else Response(status_code=202)
+
+    async def _answer(self, server_id: str, message: Any) -> dict[str, Any] | None:
+        if not isinstance(message, dict) or 'id' not in message:
+            return None  # a notification (or a response to us): nothing to answer
+        method = message.get('method')
+        params = message.get('params') or {}
+
+        def reply(result: Any) -> dict[str, Any]:
+            return {'jsonrpc': '2.0', 'id': message['id'], 'result': result}
+
+        def fail(code: int, text: str) -> dict[str, Any]:
+            return {'jsonrpc': '2.0', 'id': message['id'], 'error': {'code': code, 'message': text}}
+
+        try:
+            if method == 'initialize':
+                asked = params.get('protocolVersion')
+                tools, instructions = await self._pool.describe(server_id)
+                result: dict[str, Any] = {
+                    'protocolVersion': asked if asked in PROXY_PROTOCOL_VERSIONS else PROXY_PROTOCOL_VERSIONS[0],
+                    'capabilities': {'tools': {'listChanged': False}},
+                    'serverInfo': {'name': server_id, 'version': '1'},
+                }
+                if instructions:
+                    result['instructions'] = instructions
+                return reply(result)
+            if method == 'ping':
+                return reply({})
+            if method == 'tools/list':
+                tools, _ = await self._pool.describe(server_id)
+                return reply({'tools': tools})
+            if method == 'tools/call':
+                arguments = params.get('arguments') or {}
+                if not isinstance(params.get('name'), str) or not isinstance(arguments, dict):
+                    return fail(-32602, 'tools/call needs a name and an arguments object')
+                result = await self._pool.call_raw(server_id, params['name'], arguments)
+                if isinstance(result, str):
+                    return reply({'content': [{'type': 'text', 'text': result}], 'isError': True})
+                return reply(result.model_dump(mode='json', by_alias=True, exclude_none=True))
+            return fail(-32601, f'method {method!r} is not offered by this proxy')
+        except McpUnavailable as exc:
+            return fail(-32603, str(exc))

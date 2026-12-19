@@ -4,16 +4,23 @@
     python -m fleet.client --token-file ... ask pc-doctor "Why is my disk full?"
     python -m fleet.client --token-file ... ask doc-summarizer "Summarize this" --file report.txt
     python -m fleet.client --token-file ... ask echo-cli "hello" -p upper=true --yes
+    python -m fleet.client --token-file ... ask db-helper "Which of those was the worst?" --continue
 
 When an agent wants something from this PC that needs consent, or a PC-run
 agent has to be installed first, the question is shown here: answer y/n, or
 pass --yes / --no to answer in advance.
+
+Every request starts a conversation. --continue sends the next request into
+the last conversation with that agent, --context <id> into a given one; claude
+and pi agents then remember the earlier turns.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
+import json
 import mimetypes
 import os
 import sys
@@ -47,6 +54,7 @@ class Outcome:
     state: str
     detail: str
     output: str
+    context_id: str = ''
 
     @property
     def ok(self) -> bool:
@@ -70,6 +78,7 @@ async def ask(
     answer: Answer | None = None,
     on_output: Callable[[str], None] | None = None,
     on_progress: Callable[[str], None] | None = None,
+    context_id: str | None = None,
 ) -> Outcome:
     """Sends one request to an agent through the local runtime and follows it to the end."""
     async with httpx.AsyncClient(
@@ -85,7 +94,7 @@ async def ask(
             parts.append(new_raw_part(path.read_bytes(), media_type=media_type, filename=path.name))
         if params:
             parts.append(data_part(params, PARAMS))
-        message = Message(role=Role.ROLE_USER, message_id=str(uuid.uuid4()), parts=parts)
+        message = Message(role=Role.ROLE_USER, message_id=str(uuid.uuid4()), parts=parts, context_id=context_id or '')
         output: list[str] = []
         while True:
             state = TaskState.TASK_STATE_UNSPECIFIED
@@ -119,14 +128,14 @@ async def ask(
 
             detail = get_message_text(status) if status else ''
             if state != TaskState.TASK_STATE_INPUT_REQUIRED:
-                return Outcome(_state_name(state), detail, ''.join(output))
+                return Outcome(_state_name(state), detail, ''.join(output), context_id)
             consent = find_data(list(status.parts), CONSENT_REQUEST) if status else None
             if consent is not None:
                 reply = [data_part({'approve': await decide(consent, detail)}, CONSENT_ANSWER)]
             else:
                 text_reply = await answer(detail) if answer else None
                 if text_reply is None:
-                    return Outcome('input-required', detail, ''.join(output))
+                    return Outcome('input-required', detail, ''.join(output), context_id)
                 reply = [new_text_part(text_reply)]
             message = Message(
                 role=Role.ROLE_USER, message_id=str(uuid.uuid4()), parts=reply, task_id=task_id, context_id=context_id
@@ -199,6 +208,10 @@ def main(argv: list[str] | None = None) -> None:
     sub.add_argument('text')
     sub.add_argument('--file', action='append', default=[], type=Path, help='attach a file (repeatable)')
     sub.add_argument('-p', '--param', action='append', default=[], metavar='KEY=VALUE')
+    thread = sub.add_mutually_exclusive_group()
+    thread.add_argument('--continue', action='store_true', dest='resume',
+                        help='continue the last conversation with this agent')  # fmt: skip
+    thread.add_argument('--context', help='continue the conversation with this id')
     choice = sub.add_mutually_exclusive_group()
     choice.add_argument('--yes', action='store_const', const=True, dest='assume', help='agree to every question')
     choice.add_argument('--no', action='store_const', const=False, dest='assume', help='refuse every question')
@@ -206,10 +219,19 @@ def main(argv: list[str] | None = None) -> None:
     if not args.token_file:
         parser.error('--token-file (or FLEET_TOKEN_FILE) is required')
     token = Path(args.token_file).read_text(encoding='utf-8').strip()
+    # Remembers each agent's last conversation, next to the token file.
+    state_path = Path(args.token_file).with_name('client-conversations.json')
+    try:
+        last = json.loads(state_path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        last = {}
 
     try:
         if args.command == 'agents':
             sys.exit(asyncio.run(_list(args.runtime, token)))
+        context_id = args.context or (last.get(args.agent) if args.resume else None)
+        if args.resume and not context_id:
+            parser.error(f'no earlier conversation with {args.agent} to continue')
         outcome = asyncio.run(
             ask(
                 args.runtime,
@@ -222,6 +244,7 @@ def main(argv: list[str] | None = None) -> None:
                 answer=_answer_on_terminal,
                 on_output=lambda chunk: print(chunk, end='', flush=True),
                 on_progress=lambda line: print(f'  [{args.agent}] {line}', file=sys.stderr, flush=True),
+                context_id=context_id,
             )
         )
     except (A2AError, httpx.HTTPError, OSError) as exc:
@@ -229,6 +252,11 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(1)
     if outcome.output and not outcome.output.endswith('\n'):
         print()
+    if outcome.context_id:
+        last[args.agent] = outcome.context_id
+        with contextlib.suppress(OSError):
+            state_path.write_text(json.dumps(last, indent=2), encoding='utf-8')
+        print(f'  (conversation {outcome.context_id}: --continue to follow up)', file=sys.stderr)
     if not outcome.ok:
         print(f'FAILED {outcome.state}: {outcome.detail}', file=sys.stderr)
         sys.exit(1)

@@ -36,6 +36,14 @@ PROBE = {
     # disk_usage is declared here but turned off by the test PC's policy; screenshot is not declared.
     'client_capabilities': ['list_roots', 'disk_usage', 'list_dir', 'read_file'],
 }
+# A claude agent that never asks the PC, so tests can call it on the gateway directly as any user.
+NOTES = {
+    'id': 'notes-helper',
+    'version': '1.0.0',
+    'runs_on': 'server',
+    'install': {'type': 'builtin'},
+    'interface': {'type': 'claude'},
+}
 
 
 def free_port() -> int:
@@ -68,7 +76,7 @@ def published(tmp_path):
     repo = tmp_path / 'repo'
     repo.mkdir()
     source = yaml.safe_load((DEMO / 'catalog.src.yaml').read_text(encoding='utf-8'))
-    agents = [*source['agents'], copy.deepcopy(PROBE)]
+    agents = [*source['agents'], copy.deepcopy(PROBE), copy.deepcopy(NOTES)]
     for agent in agents:
         if 'package' in agent:
             folder = TESTS / 'agents' / agent['id'] if agent['id'] == 'probe' else DEMO / 'agents' / agent['id']

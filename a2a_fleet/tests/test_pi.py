@@ -18,11 +18,15 @@ from pathlib import Path
 import pytest
 
 from fake_openai import FakeOpenAI, text, tools
+from fleet import client
 from test_e2e import ask, audit
+from test_mcp import mcp_pids
 
 
 PI = os.environ.get('FLEET_TEST_PI') or shutil.which('pi')
 needs_pi = pytest.mark.skipif(not PI, reason='pi is not installed')
+linux_only_needs_pi = pytest.mark.skipif(not PI or not sys.platform.startswith('linux'),
+                                         reason='needs pi, and /proc to count processes')
 
 PC_TOOLS = {'mcp__fleet_pc__list_roots', 'mcp__fleet_pc__list_dir', 'mcp__fleet_pc__read_file'}
 DB_TOOLS = {'mcp__incident_db__search_incidents', 'mcp__incident_db__get_incident'}
@@ -51,25 +55,45 @@ def tool_messages(request):
     return {message['tool_call_id']: str(message['content']) for message in request['messages'] if message['role'] == 'tool'}
 
 
-def pi_processes(world) -> list[int]:
+def run_processes(world, only_pi: bool = False) -> list[int]:
+    """Processes started for this test's pi conversations: pi and the MCP bridge it starts.
+
+    pi renames its process to "pi", so its command line shows no paths; its
+    environment (which its children inherit) still names the agent folder in
+    the gateway's conversations folder.
+    """
     if not sys.platform.startswith('linux'):
         return []
-    marker = str(world.work / 'gateway' / 'work')
+    marker = f'PI_CODING_AGENT_DIR={world.work / "gateway" / "conversations"}'.encode()
     found = []
     for entry in Path('/proc').iterdir():
         if entry.name.isdigit():
             try:
-                cmdline = (entry / 'cmdline').read_bytes().replace(b'\0', b' ').decode()
+                environ = (entry / 'environ').read_bytes()
+                cmdline = (entry / 'cmdline').read_bytes()
             except OSError:
                 continue
-            if marker in cmdline:
+            ours = any(item.startswith(marker) for item in environ.split(b'\0'))
+            if ours and (not only_pi or cmdline.split(b'\0')[0].strip() == b'pi'):
                 found.append(int(entry.name))
     return found
 
 
+def pi_processes(world) -> list[int]:
+    """The pi processes alone."""
+    return run_processes(world, only_pi=True)
+
+
 def settled(world):
+    """Closes the open conversations by idling them out, then checks nothing is left behind."""
+    world.gateway.conversation_idle = 0
     deadline = time.monotonic() + 15
-    while pi_processes(world) or any((world.work / 'gateway' / 'work').iterdir()):
+    while (
+        run_processes(world)
+        or world.gateway.conversations
+        or any((world.work / 'gateway' / 'work').iterdir())
+        or any((world.work / 'gateway' / 'conversations').iterdir())
+    ):
         assert time.monotonic() < deadline, 'pi run was not cleaned up'
         time.sleep(0.1)
     assert world.gateway.waiting == 0
@@ -148,7 +172,7 @@ def test_the_bridge_channel_only_answers_its_own_run(published, tmp_path):
     agent = published.catalog.get('db-helper-glm')
 
     async def scenario():
-        session = PiSession(agent, 'x', [], pi_command='pi', mcp_servers=[], models_file=None,
+        session = PiSession(agent, pi_command='pi', mcp_urls={}, mcp_token='unused', models_file=None,
                             run_dir=tmp_path / 'run', bridge_timeout=5)  # fmt: skip
         listener = await asyncio.start_server(session._serve_bridge, '127.0.0.1', 0)
         port = listener.sockets[0].getsockname()[1]
@@ -173,3 +197,68 @@ def test_the_bridge_channel_only_answers_its_own_run(published, tmp_path):
         listener.close()
 
     asyncio.run(scenario())
+
+
+def ask_in(world, agent, text, context_id):
+    import asyncio
+
+    async def decide(_consent, _question):
+        return True
+
+    return asyncio.run(client.ask(world.local_url, world.local_token, agent, text, decide=decide, context_id=context_id))
+
+
+@needs_pi
+def test_a_follow_up_goes_to_the_same_pi_session(world, glm):
+    fake = glm(text('INC-1037 was the worst.'), text('It is still being monitored.'))
+    first, _ = ask(world, 'db-helper-glm', 'Which incident last week was the worst?')
+    assert first.ok
+    [pid] = pi_processes(world)
+    second = ask_in(world, 'db-helper-glm', 'Is it fixed?', first.context_id)
+    assert second.ok and second.output == 'It is still being monitored.'
+    assert pi_processes(world) == [pid]  # the same pi process answered the follow-up
+    contents = [str(message.get('content')) for message in fake.requests[1]['messages']]
+    assert any('Which incident last week' in item for item in contents)
+    assert any('INC-1037 was the worst.' in item for item in contents)
+    settled(world)
+
+
+@linux_only_needs_pi
+def test_pi_conversations_share_one_mcp_server_process(world, glm):
+    search = tools(('mcp__incident_db__search_incidents', {'since_days': 30, 'keyword': ''}))
+    fake = glm(search, text('first'), search, text('second'))
+    assert ask(world, 'db-helper-glm', 'one')[0].ok
+    assert ask(world, 'db-helper-glm', 'two')[0].ok  # a second conversation, so a second pi process
+    assert len(pi_processes(world)) == 2
+    assert len(mcp_pids(world)) == 1  # but both reached the one incident-db the gateway runs
+    assert 'INC-1021' in ' '.join(str(m.get('content')) for m in fake.requests[3]['messages'] if m['role'] == 'tool')
+    settled(world)
+    assert len(mcp_pids(world)) == 1  # the shared server outlives conversations, until the gateway stops
+
+
+@needs_pi
+def test_the_mcp_proxy_opens_only_what_a_conversation_was_granted(world, glm):
+    import httpx
+
+    glm(text('ok'))
+    assert ask(world, 'db-helper-glm', 'start the proxy')[0].ok
+    proxy = world.gateway.mcp_proxy
+    url = proxy.url('incident-db')
+    body = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'}
+
+    def post(token):
+        headers = {'Authorization': f'Bearer {token}'} if token else {}
+        return httpx.post(url, json=body, headers=headers, trust_env=False)
+
+    assert post(None).status_code == 401
+    assert post('x' * 43).status_code == 401
+    assert post(proxy.grant([])).status_code == 403
+    granted = proxy.grant(['incident-db'])
+    listing = post(granted).json()
+    assert {tool['name'] for tool in listing['result']['tools']} == {'search_incidents', 'get_incident'}
+    proxy.revoke(granted)
+    assert post(granted).status_code == 401
+    [conversation_grant] = [c.grant for c in world.gateway._conversations.values()]
+    assert post(conversation_grant).status_code == 200
+    settled(world)
+    assert post(conversation_grant).status_code == 401  # closing the conversation revoked its token

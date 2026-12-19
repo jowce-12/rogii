@@ -1,14 +1,18 @@
-"""The `pi` agent type: the pi coding agent, one process per request, with the model the catalog names.
+"""The `pi` agent type: the pi coding agent, one process per conversation, with the model the catalog names.
 
 pi runs in RPC mode (JSON lines on stdin and stdout) inside a fresh agent folder
-that holds only this run's configuration:
+that holds only this conversation's configuration:
 
-* the agent's MCP servers from the catalog (those this user may use), started by pi;
+* the agent's MCP servers from the catalog (those this user may use), reached
+  over HTTP through the gateway's shared connections (fleet.mcp_adapter.McpHttpProxy);
 * for agents that declare client capabilities, the `fleet-pc` bridge (fleet.pi_bridge),
   whose tool calls come back to this session over a loopback channel and go to the
   caller's PC like any other capability request;
 * an optional `models.json` from the gateway, to point a provider at another
   endpoint (an in-house GLM deployment, say).
+
+The process lives as long as the conversation: each follow-up in the same A2A
+context is another prompt to the same pi session, so it remembers earlier turns.
 
 pi's own tools (read, bash, edit, write) are not declared to the model: on a
 shared gateway they would run on the gateway for any caller. Extensions,
@@ -30,7 +34,6 @@ import subprocess
 import sys
 import threading
 
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -51,16 +54,6 @@ answer and may ask the user first. Other mcp__ tools query systems next to you. 
 A tool call that fails was refused or failed: do not retry it in another form, \
 answer with what you have and say what you could not check. Keep the answer \
 short and concrete."""
-
-
-@dataclass(frozen=True)
-class PiMcpServer:
-    """A catalog MCP server as one entry of the run's mcp.json."""
-
-    name: str
-    argv: list[str]
-    cwd: Path
-    timeout: float
 
 
 def pi_server_name(agent_id: str) -> str:
@@ -85,20 +78,18 @@ class PiSession:
     def __init__(
         self,
         agent: AgentSpec,
-        prompt: str,
-        files: list[dict[str, Any]],
         *,
         pi_command: str,
-        mcp_servers: list[PiMcpServer],
+        mcp_urls: dict[str, str],
+        mcp_token: str,
         models_file: Path | None,
         run_dir: Path,
         bridge_timeout: float,
     ) -> None:
         self._agent = agent
-        self._prompt = prompt
-        self._files = files
         self._pi_command = pi_command
-        self._mcp_servers = mcp_servers
+        self._mcp_urls = mcp_urls
+        self._mcp_token = mcp_token
         self._models_file = models_file
         self._run_dir = run_dir
         self._bridge_timeout = bridge_timeout
@@ -114,7 +105,7 @@ class PiSession:
     # --- start ----------------------------------------------------------------
 
     async def start(self) -> None:
-        """Writes the run's configuration, starts pi and sends it the request."""
+        """Writes the conversation's configuration and starts pi."""
         loop = asyncio.get_running_loop()
         agent_dir = self._run_dir / 'agent'
         cwd = self._run_dir / 'cwd'
@@ -124,14 +115,13 @@ class PiSession:
             shutil.copyfile(self._models_file, agent_dir / 'models.json')
 
         servers: dict[str, Any] = {
-            pi_server_name(server.name): {
-                'command': server.argv[0],
-                'args': server.argv[1:],
-                'cwd': str(server.cwd),
+            pi_server_name(server_id): {
+                'url': url,
+                'headers': {'Authorization': f'Bearer {self._mcp_token}'},
                 'exposure': 'direct',
-                'timeout': server.timeout,
+                'timeout': self._agent.timeout_sec,
             }
-            for server in self._mcp_servers
+            for server_id, url in self._mcp_urls.items()
         }
         if self._agent.client_capabilities:
             self._listener = await asyncio.start_server(self._serve_bridge, '127.0.0.1', 0)
@@ -180,12 +170,17 @@ class PiSession:
         finally:
             log.close()
         threading.Thread(target=self._read, args=(loop,), daemon=True).start()
-        self._send({'id': 'prompt', 'type': 'prompt', **self._prompt_fields()})
 
-    def _prompt_fields(self) -> dict[str, Any]:
+    async def ask(self, prompt: str, files: list[dict[str, Any]]) -> None:
+        """Sends one request (the first, or a follow-up) to the pi session."""
+        self._settled = False
+        self._error = None
+        self._send({'id': secrets.token_hex(4), 'type': 'prompt', **self._prompt_fields(prompt, files)})
+
+    def _prompt_fields(self, prompt: str, files: list[dict[str, Any]]) -> dict[str, Any]:
         parts = []
         images = []
-        for item in self._files:
+        for item in files:
             data = Path(item['path']).read_bytes()
             if item['media_type'] in IMAGE_TYPES:
                 images.append({'type': 'image', 'data': base64.b64encode(data).decode('ascii'), 'mimeType': item['media_type']})
@@ -193,7 +188,7 @@ class PiSession:
                 parts.append(f'Attached file {item["name"]}: binary, {len(data)} bytes, not shown.')
             else:
                 parts.append(f'Attached file {item["name"]}:\n{data[:MAX_ATTACHMENT_TEXT].decode("utf-8", "replace")}')
-        fields: dict[str, Any] = {'message': '\n\n'.join([*parts, self._prompt])}
+        fields: dict[str, Any] = {'message': '\n\n'.join([*parts, prompt])}
         if images:
             fields['images'] = images
         return fields

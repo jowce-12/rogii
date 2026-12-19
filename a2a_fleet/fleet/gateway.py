@@ -23,6 +23,7 @@ import re
 import secrets
 import shutil
 import threading
+import time
 
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
@@ -62,9 +63,9 @@ from fleet.a2a_app import (
     token_digest,
 )
 from fleet.adapters import AdapterError, StdioAgentSession
-from fleet.catalog import AgentSpec, Catalog, CatalogError, load_catalog
+from fleet.catalog import MODEL_INTERFACES, AgentSpec, Catalog, CatalogError, load_catalog
 from fleet.installer import InstallError, Progress
-from fleet.mcp_adapter import McpPool, McpUnavailable
+from fleet.mcp_adapter import McpHttpProxy, McpPool, McpUnavailable
 from fleet.protocol import CAPABILITY_REQUEST, CAPABILITY_RESULT, EXTENSION_URI, PARAMS, data_part, find_data
 from fleet.runtime import AgentHost, OperationError, check_prompt
 
@@ -73,10 +74,16 @@ logger = logging.getLogger('fleet.gateway')
 
 MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024
 DEFAULT_PARK_TIMEOUT = 300.0
+DEFAULT_CONVERSATION_IDLE = 900.0
+DEFAULT_CONVERSATIONS_PER_USER = 4
 
 
 class BadRequest(ValueError):
     """The message is not something this agent accepts."""
+
+
+class ConversationBusy(BadRequest):
+    """The conversation is still answering, or the user has too many open."""
 
 
 class Session(Protocol):
@@ -105,6 +112,18 @@ class StdioSession:
 
 
 @dataclass
+class Conversation:
+    """A claude or pi session kept between the tasks of one A2A context of one user."""
+
+    key: tuple[str, str, str]  # user, agent, context
+    session: Any
+    folder: Path
+    grant: str | None = None  # this conversation's token for the MCP proxy (pi only)
+    busy: bool = True
+    last_used: float = field(default_factory=time.monotonic)
+
+
+@dataclass
 class Run:
     """One task's work in progress, kept between execute() calls while the task waits on a PC."""
 
@@ -112,6 +131,7 @@ class Run:
     agent: AgentSpec
     session: Session
     work_dir: Path
+    conversation: Conversation | None = None
     artifact_id: str = field(default_factory=lambda: secrets.token_hex(8))
     chunks_sent: int = 0
     pending: dict[str, Any] | None = None
@@ -230,10 +250,12 @@ class ServerAgentExecutor(AgentExecutor):
                 return
             work_dir.mkdir(parents=True, exist_ok=True)
             user = context.call_context.user.user_name
-            if self._agent.interface == 'claude':
-                session: Session = await self._gateway.claude_session(self._agent, prompt, files, user, progress)
-            elif self._agent.interface == 'pi':
-                session = await self._gateway.pi_session(self._agent, prompt, files, user, progress, work_dir)
+            conversation = None
+            if self._agent.interface in MODEL_INTERFACES:
+                conversation = await self._gateway.open_turn(
+                    self._agent, user, context.context_id, prompt, files, progress
+                )
+                session: Session = conversation.session
             else:
                 raw = await asyncio.to_thread(host.open_stdio, self._agent.id, params, work_dir)
                 session = StdioSession(raw)
@@ -246,6 +268,10 @@ class ServerAgentExecutor(AgentExecutor):
             cancel.set()
             shutil.rmtree(work_dir, ignore_errors=True)
             raise
+        except BadRequest as exc:
+            shutil.rmtree(work_dir, ignore_errors=True)
+            await updater.reject(self._say(updater, str(exc)))
+            return
         except (InstallError, OperationError, AdapterError, McpUnavailable) as exc:
             shutil.rmtree(work_dir, ignore_errors=True)
             logger.warning('%s failed: %s', self._agent.id, exc)
@@ -256,7 +282,9 @@ class ServerAgentExecutor(AgentExecutor):
             logger.exception('%s failed', self._agent.id)
             await updater.failed(self._say(updater, _describe_error(exc)))
             return
-        run = Run(task_id=context.task_id, agent=self._agent, session=session, work_dir=work_dir)
+        run = Run(
+            task_id=context.task_id, agent=self._agent, session=session, work_dir=work_dir, conversation=conversation
+        )
         await self._pump(run, updater, context.requested_extensions)
 
     async def cancel(self, context: RequestContext, event_queue: EventQueue) -> None:
@@ -264,7 +292,7 @@ class ServerAgentExecutor(AgentExecutor):
         assert context.task_id and context.context_id
         run = self._gateway.unpark(context.task_id)
         if run is not None:
-            await self._gateway.finish(run)
+            await self._gateway.end_run(run)
         await TaskUpdater(event_queue, context.task_id, context.context_id).cancel()
 
     @staticmethod
@@ -305,7 +333,7 @@ class ServerAgentExecutor(AgentExecutor):
         assert context.message is not None and run.pending is not None
         answer = find_data(list(context.message.parts), CAPABILITY_RESULT)
         if answer is None or answer.get('request_id') != run.pending['request_id']:
-            await self._gateway.finish(run)
+            await self._gateway.end_run(run)
             await updater.failed(self._say(updater, 'expected the answer to the pending capability request'))
             return
         try:
@@ -323,7 +351,7 @@ class ServerAgentExecutor(AgentExecutor):
         try:
             await run.session.provide(request_id, result, files)
         except Exception as exc:
-            await self._gateway.finish(run)
+            await self._gateway.end_run(run)
             await updater.failed(self._say(updater, _describe_error(exc)))
             return
         await self._pump(run, updater, context.requested_extensions)
@@ -331,6 +359,7 @@ class ServerAgentExecutor(AgentExecutor):
     async def _pump(self, run: Run, updater: TaskUpdater, requested_extensions: set[str]) -> None:
         """Forwards what the agent produces until it finishes, fails, or waits on the PC."""
         parked = False
+        finished = False  # a conversation survives only a turn that ended well
         try:
             while True:
                 event = await run.session.next_event()
@@ -369,6 +398,7 @@ class ServerAgentExecutor(AgentExecutor):
                     await updater.failed(self._say(updater, str(event.get('message') or 'the agent reported an error')))
                     return
                 elif kind == 'done':
+                    finished = True
                     if run.chunks_sent:
                         await updater.add_artifact(
                             [new_text_part('')], artifact_id=run.artifact_id, name='output', append=True, last_chunk=True
@@ -386,7 +416,7 @@ class ServerAgentExecutor(AgentExecutor):
             await updater.failed(self._say(updater, _describe_error(exc)))
         finally:
             if not parked:
-                await self._gateway.finish(run)
+                await self._gateway.end_run(run, keep=finished)
 
     async def _vet(self, run: Run, event: dict[str, Any], requested_extensions: set[str]) -> dict[str, Any] | None:
         """Turns a capability request into one for the PC, or answers it here with an error."""
@@ -446,6 +476,8 @@ class Gateway:
         claude_client_factory: Callable[[], Any] | None = None,
         pi_command: str | None = None,
         pi_models: Path | None = None,
+        conversation_idle: float = DEFAULT_CONVERSATION_IDLE,
+        conversations_per_user: int = DEFAULT_CONVERSATIONS_PER_USER,
     ) -> None:
         self.catalog = catalog
         self.root = root.resolve()
@@ -454,6 +486,11 @@ class Gateway:
         self.park_timeout = park_timeout
         self.host = AgentHost(catalog, self.root)
         self.mcp = McpPool(self.host)
+        self.mcp_proxy = McpHttpProxy(self.mcp)
+        self.conversation_idle = conversation_idle
+        self.conversations_per_user = conversations_per_user
+        self._conversations: dict[tuple[str, str, str], Conversation] = {}
+        self._opening: set[tuple[str, str, str]] = set()
         self._parked: dict[str, Run] = {}
         self._background: set[asyncio.Task[None]] = set()
         self._claude_client_factory = claude_client_factory
@@ -529,33 +566,118 @@ class Gateway:
         files: list[dict[str, Any]],
         user: str,
         progress: Progress,
-        work_dir: Path,
-    ) -> Session:
-        """A session of a `pi` agent: its own pi process, with the MCP servers this user may use."""
-        from fleet.pi_agent import PiMcpServer, PiSession, find_pi  # noqa: PLC0415
+        folder: Path,
+    ) -> tuple[Any, str]:
+        """A pi process for a new conversation, reaching the MCP servers this user may use."""
+        from fleet.pi_agent import PiSession, find_pi  # noqa: PLC0415
 
         command = find_pi(self.pi_command)
-        servers = []
-        for server_id in self.catalog.mcp_servers_for(agent, user):
-            await asyncio.to_thread(self.host.ensure, server_id, progress, threading.Event())
-            argv, cwd = self.host.server_command(server_id)
-            servers.append(PiMcpServer(server_id, argv, cwd, self.catalog.get(server_id).timeout_sec))
+        servers = self.catalog.mcp_servers_for(agent, user)
+        for server_id in servers:
+            await self.mcp.tools(server_id, progress)  # started before pi connects, shared by every run
+        await self.mcp_proxy.start()
+        grant = self.mcp_proxy.grant(servers)
         session = PiSession(
             agent,
-            prompt,
-            files,
             pi_command=command,
-            mcp_servers=servers,
+            mcp_urls={server_id: self.mcp_proxy.url(server_id) for server_id in servers},
+            mcp_token=grant,
             models_file=self.pi_models,
-            run_dir=work_dir / 'pi',
+            run_dir=folder,
             bridge_timeout=self.park_timeout + 60,
         )
         try:
             await session.start()
+            await session.ask(prompt, files)
         except BaseException:
             await session.close()
+            self.mcp_proxy.revoke(grant)
             raise
-        return session
+        return session, grant
+
+    # --- conversations --------------------------------------------------------
+
+    async def open_turn(
+        self,
+        agent: AgentSpec,
+        user: str,
+        context_id: str,
+        prompt: str,
+        files: list[dict[str, Any]],
+        progress: Progress,
+    ) -> Conversation:
+        """Starts a turn: in the user's existing conversation for this context, or in a new one.
+
+        Conversations are keyed by user as well as context, so nobody can continue
+        another user's conversation by sending its context id.
+        """
+        key = (user, agent.id, context_id)
+        conversation = self._conversations.get(key)
+        if conversation is not None or key in self._opening:
+            if conversation is None or conversation.busy:
+                raise ConversationBusy('this conversation is still answering an earlier request')
+            conversation.busy = True
+            try:
+                await conversation.session.ask(prompt, files)
+            except BaseException:
+                await self.close_conversation(conversation)
+                raise
+            return conversation
+
+        self._opening.add(key)
+        try:
+            await self._make_room(user)
+            folder = self.root / 'conversations' / secrets.token_hex(8)
+            folder.mkdir(parents=True)
+            grant = None
+            try:
+                if agent.interface == 'claude':
+                    session = await self.claude_session(agent, prompt, files, user, progress)
+                else:
+                    session, grant = await self.pi_session(agent, prompt, files, user, progress, folder)
+            except BaseException:
+                shutil.rmtree(folder, ignore_errors=True)
+                raise
+            conversation = Conversation(key, session, folder, grant)
+            self._conversations[key] = conversation
+            return conversation
+        finally:
+            self._opening.discard(key)
+
+    async def _make_room(self, user: str) -> None:
+        mine = [item for item in self._conversations.values() if item.key[0] == user]
+        while len(mine) >= self.conversations_per_user:
+            idle = [item for item in mine if not item.busy]
+            if not idle:
+                raise ConversationBusy(f'you already have {len(mine)} conversations in progress')
+            oldest = min(idle, key=lambda item: item.last_used)
+            await self.close_conversation(oldest)
+            mine.remove(oldest)
+
+    async def close_conversation(self, conversation: Conversation) -> None:
+        """Ends a conversation: its session, its MCP grant and its files."""
+        if self._conversations.get(conversation.key) is conversation:
+            del self._conversations[conversation.key]
+        try:
+            await conversation.session.close()
+        finally:
+            if conversation.grant:
+                self.mcp_proxy.revoke(conversation.grant)
+            shutil.rmtree(conversation.folder, ignore_errors=True)
+
+    async def _reap_idle(self) -> None:
+        while True:
+            await asyncio.sleep(1.0)
+            now = time.monotonic()
+            for conversation in list(self._conversations.values()):
+                if not conversation.busy and now - conversation.last_used > self.conversation_idle:
+                    logger.info('closing idle conversation %s/%s', conversation.key[0], conversation.key[1])
+                    await self.close_conversation(conversation)
+
+    @property
+    def conversations(self) -> int:
+        """How many conversations are open."""
+        return len(self._conversations)
 
     # --- runs waiting on a PC -----------------------------------------------
 
@@ -575,14 +697,20 @@ class Gateway:
         run = self._parked.pop(task_id, None)
         if run is not None:
             logger.info('%s: no answer from the PC within %gs, stopping task %s', run.agent.id, self.park_timeout, task_id)
-            task = asyncio.get_running_loop().create_task(self.finish(run))
+            task = asyncio.get_running_loop().create_task(self.end_run(run))
             self._background.add(task)
             task.add_done_callback(self._background.discard)
 
-    async def finish(self, run: Run) -> None:
-        """Stops a run's process and removes its working files."""
+    async def end_run(self, run: Run, keep: bool = False) -> None:
+        """Ends a task's run. Its conversation stays open only if the turn ended well (`keep`)."""
         try:
-            await run.session.close()
+            if run.conversation is None:
+                await run.session.close()
+            elif keep:
+                run.conversation.busy = False
+                run.conversation.last_used = time.monotonic()
+            else:
+                await self.close_conversation(run.conversation)
         finally:
             shutil.rmtree(run.work_dir, ignore_errors=True)
 
@@ -626,13 +754,18 @@ class Gateway:
 
         @contextlib.asynccontextmanager
         async def lifespan(_: Starlette) -> AsyncIterator[None]:
+            reaper = asyncio.get_running_loop().create_task(self._reap_idle())
             try:
                 yield
             finally:
+                reaper.cancel()
                 for task_id in list(self._parked):
                     run = self.unpark(task_id)
                     if run is not None:
-                        await self.finish(run)
+                        await self.end_run(run)
+                for conversation in list(self._conversations.values()):
+                    await self.close_conversation(conversation)
+                await self.mcp_proxy.stop()
                 await self.mcp.close()
                 await asyncio.to_thread(self.host.stop_all)
 
@@ -658,6 +791,10 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument('--public-url', help='URL PCs use to reach the gateway')
     parser.add_argument('--park-timeout', type=float, default=DEFAULT_PARK_TIMEOUT,
                         help='seconds a task may wait for a PC to answer')  # fmt: skip
+    parser.add_argument('--conversation-idle', type=float, default=DEFAULT_CONVERSATION_IDLE,
+                        help='seconds a claude or pi conversation is kept after its last turn')  # fmt: skip
+    parser.add_argument('--conversations-per-user', type=int, default=DEFAULT_CONVERSATIONS_PER_USER,
+                        help='open conversations per user; the oldest idle one closes first')  # fmt: skip
     parser.add_argument('--pi', help='pi executable for pi agents (default: pi on PATH)')
     parser.add_argument('--pi-models', type=Path,
                         help="models.json handed to every pi run, e.g. to point a provider at an in-house endpoint")  # fmt: skip
@@ -685,6 +822,8 @@ def main(argv: list[str] | None = None) -> None:
         args.park_timeout,
         pi_command=args.pi,
         pi_models=args.pi_models,
+        conversation_idle=args.conversation_idle,
+        conversations_per_user=args.conversations_per_user,
     )
     logger.info('gateway serving %s with %d server agents', public_url, len(gateway.catalog.on('server')))
     uvicorn.run(

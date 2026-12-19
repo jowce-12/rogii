@@ -151,6 +151,15 @@ class ClaudeSession:
             self._messages.append({'role': 'user', 'content': self._results})
             self._results = []
 
+    async def ask(self, prompt: str, files: list[dict[str, Any]]) -> None:
+        """A follow-up in the same conversation: the earlier turns stay in the history."""
+        if self._pending or self._results:
+            raise RuntimeError('the previous turn has not finished')
+        self._messages.append({'role': 'user', 'content': [*_attachment_blocks(files), {'type': 'text', 'text': prompt}]})
+        self._events.clear()
+        self._finished = False
+        self._turns = 0
+
     async def close(self) -> None:
         """Nothing to release: the conversation lives in memory only."""
 
