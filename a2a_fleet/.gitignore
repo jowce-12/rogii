@@ -4,3 +4,5 @@ __pycache__/
 .build-venv/
 build/
 dist/
+# The repository root ignores *.html; the browser screen is source, so keep it.
+!fleet/ui/index.html

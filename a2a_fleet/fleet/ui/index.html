@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>A2A Fleet</title>
+  <link rel="stylesheet" href="/ui/static/app.css">
+</head>
+<body>
+  <div class="app">
+    <aside class="sidebar">
+      <header class="sidebar-head">
+        <h1>A2A Fleet</h1>
+        <p class="muted">이 PC에서 쓸 수 있는 에이전트</p>
+      </header>
+      <ul id="agents" class="agents" aria-label="에이전트 목록"></ul>
+      <p id="agents-error" class="error" hidden></p>
+      <footer class="sidebar-foot">
+        <button id="stop" type="button" class="quiet">로컬 런타임 종료</button>
+      </footer>
+    </aside>
+
+    <main class="chat">
+      <header class="chat-head">
+        <div>
+          <h2 id="agent-name">에이전트를 고르세요</h2>
+          <p id="agent-desc" class="muted"></p>
+        </div>
+        <button id="new-chat" type="button" disabled>새 대화</button>
+      </header>
+
+      <section id="log" class="log" aria-live="polite">
+        <p id="empty" class="empty muted">왼쪽에서 에이전트를 고른 뒤 질문을 보내세요. PC 정보가 필요하면 여기서 허용 여부를 묻습니다.</p>
+      </section>
+
+      <form id="composer" class="composer">
+        <ul id="files" class="files"></ul>
+        <div class="row">
+          <label class="attach" title="파일 첨부">
+            첨부
+            <input id="file-input" type="file" multiple>
+          </label>
+          <textarea id="text" rows="2" placeholder="질문을 입력하세요 (Enter 보내기, Shift+Enter 줄바꿈)" disabled></textarea>
+          <button id="send" type="submit" class="primary" disabled>보내기</button>
+        </div>
+      </form>
+    </main>
+  </div>
+  <script src="/ui/static/app.js"></script>
+</body>
+</html>
