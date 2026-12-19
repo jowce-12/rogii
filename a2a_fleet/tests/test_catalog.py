@@ -44,6 +44,15 @@ ASKER = {
     'interface': {'type': 'stdio-agent', 'command': ['{install_dir}/asker.exe']},
     'client_capabilities': ['list_dir', 'read_file'],
 }
+MCP = {
+    'id': 'kb',
+    'version': '1.0',
+    'runs_on': 'server',
+    'package': {'file': 'kb.zip', 'sha256': 'd' * 64},
+    'install': {'type': 'zip'},
+    'interface': {'type': 'mcp', 'command': ['{install_dir}/kb-server.exe', '--stdio']},
+    'allowed_users': ['alice'],
+}
 CLAUDE = {
     'id': 'helper',
     'version': '1.0',
@@ -51,6 +60,7 @@ CLAUDE = {
     'install': {'type': 'builtin'},
     'interface': {'type': 'claude'},
     'client_capabilities': ['system_info'],
+    'mcp_servers': ['kb'],
 }
 
 
@@ -72,7 +82,7 @@ def changed(agent, **changes):
 
 
 def test_valid_catalog_renders_one_argument_per_template_item():
-    parsed = parse_catalog(catalog(SERVER, CLI, ASKER, CLAUDE))
+    parsed = parse_catalog(catalog(SERVER, CLI, ASKER, MCP, CLAUDE))
     server = parsed.get('server-agent')
     values = server.resolve_params(None)
     argv = server.render_command({**values, 'install_dir': 'C:/fleet/agents/x', 'port': 5000})
@@ -110,11 +120,29 @@ def test_client_document_holds_only_client_agents_the_user_may_use():
         (changed(CLAUDE, interface__command=['x']), 'has no command'),
         (changed(CLI, allowed_users=['alice; drop']), 'allowed_users'),
         (changed(SERVER, id='Bad Id'), 'invalid agent id'),
+        (changed(MCP, runs_on='client'), 'runs on the client must be'),
+        (changed(MCP, interface__command=['{install_dir}/kb.exe', '{port}']), 'unknown placeholder'),
+        (changed(ASKER, mcp_servers=['kb']), 'only claude agents can use mcp_servers'),
     ],
 )
 def test_malformed_catalog_is_rejected(agent, message):
     with pytest.raises(CatalogError, match=message):
-        parse_catalog(catalog(agent))
+        parse_catalog(catalog(agent, MCP))
+
+
+@pytest.mark.parametrize('servers', [['nowhere'], ['server-agent']])
+def test_mcp_servers_must_name_mcp_entries(servers):
+    with pytest.raises(CatalogError, match='is not an mcp entry'):
+        parse_catalog(catalog(SERVER, MCP, changed(CLAUDE, mcp_servers=servers)))
+
+
+def test_an_mcp_server_is_a_tool_source_with_its_own_access_list():
+    parsed = parse_catalog(catalog(MCP, CLAUDE))
+    assert parsed.get('kb').is_agent is False and parsed.get('helper').is_agent is True
+    helper = parsed.get('helper')
+    assert parsed.mcp_servers_for(helper, 'alice') == ['kb']
+    # bob may use the helper, but not with the tools of a server he is not allowed to use.
+    assert parsed.mcp_servers_for(helper, 'bob') == []
 
 
 @pytest.mark.parametrize(

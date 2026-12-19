@@ -1,20 +1,27 @@
-"""The `claude` agent type: Claude answers, using the caller's PC through declared client capabilities.
+"""The `claude` agent type: Claude answers, with two kinds of tools.
 
-The session runs the tool-use loop one step at a time, so the gateway can pause
-the A2A task while a PC decides whether to answer a capability request, and
-pick the loop up again when the answer comes back. The model never sees more
-of the PC than the PC's own policy hands back.
+* The tools of the agent's MCP servers, which run next to the gateway. Calls to
+  them happen right away, inside a turn.
+* The declared client capabilities, which reach the caller's PC. The session
+  runs the tool-use loop one step at a time, so the gateway can pause the A2A
+  task while the PC decides whether to answer, and pick the loop up again when
+  the answer comes back. The model never sees more of the PC than the PC's own
+  policy hands back.
 """
 
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
+import re
 
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
 from fleet.catalog import AgentSpec
+from fleet.mcp_adapter import McpResult, McpTool
 from fleet.protocol import CAPABILITIES
 
 
@@ -23,11 +30,22 @@ MAX_ATTACHMENT_TEXT = 200_000
 IMAGE_TYPES = ('image/png', 'image/jpeg', 'image/gif', 'image/webp')
 
 DEFAULT_SYSTEM = """\
-You answer questions about the user's own PC. You can look at it only through \
-the tools provided; each call reaches the user's PC, which decides by its own \
-rules whether to answer and may ask the user first. A call that comes back as an \
-error was refused or failed: do not retry it in another form, answer with what \
-you have and say what you could not check. Keep the answer short and concrete."""
+You help the user with questions about their work and their own PC. Tools whose \
+names start with a server name and two underscores query systems next to you. \
+The other tools reach the user's PC, which decides by its own rules whether to \
+answer and may ask the user first. A call that comes back as an error was \
+refused or failed: do not retry it in another form, answer with what you have \
+and say what you could not check. Keep the answer short and concrete."""
+
+CallMcp = Callable[[McpTool, dict[str, Any]], Awaitable[McpResult]]
+
+
+def mcp_tool_name(tool: McpTool) -> str:
+    """The name Claude sees for an MCP tool: server__tool, within the API's naming rules."""
+    name = re.sub(r'[^A-Za-z0-9_-]', '_', f'{tool.server}__{tool.name}')
+    if len(name) > 64:
+        name = name[:55] + '_' + hashlib.sha256(name.encode()).hexdigest()[:8]
+    return name
 
 
 def _attachment_blocks(files: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -54,10 +72,28 @@ def _image_block(data: bytes, media_type: str) -> dict[str, Any]:
 class ClaudeSession:
     """One request to a `claude` agent, driven step by step by the gateway."""
 
-    def __init__(self, agent: AgentSpec, prompt: str, files: list[dict[str, Any]], client: Any) -> None:
+    def __init__(
+        self,
+        agent: AgentSpec,
+        prompt: str,
+        files: list[dict[str, Any]],
+        client: Any,
+        mcp_tools: list[McpTool] | None = None,
+        call_mcp: CallMcp | None = None,
+    ) -> None:
         self._agent = agent
         self._client = client
-        self._tools = [
+        self._call_mcp = call_mcp
+        self._mcp = {mcp_tool_name(tool): tool for tool in mcp_tools or []}
+        self._tools: list[dict[str, Any]] = [
+            {
+                'name': name,
+                'description': f'[{tool.server}] {tool.description}'[:1024],
+                'input_schema': tool.input_schema,
+            }
+            for name, tool in self._mcp.items()
+        ]
+        self._tools += [
             {
                 'name': name,
                 'description': CAPABILITIES[name].description,
@@ -150,8 +186,27 @@ class ClaudeSession:
         if response.stop_reason == 'tool_use' and calls:
             if text:
                 self._events.append({'type': 'progress', 'text': text})
-            self._pending = calls
+            # MCP tools run here and now; the PC's capabilities wait for the PC, one at a time.
+            for call in calls:
+                if call.name in self._mcp or call.name not in self._agent.client_capabilities:
+                    self._results.append(await self._run_mcp(call))
+            self._pending = [call for call in calls if call.name in self._agent.client_capabilities]
+            if not self._pending:
+                self._messages.append({'role': 'user', 'content': self._results})
+                self._results = []
             return
         if text:
             self._events.append({'type': 'output', 'text': text})
         self._finished = True
+
+    async def _run_mcp(self, call: Any) -> dict[str, Any]:
+        tool = self._mcp.get(call.name)
+        if tool is None or self._call_mcp is None:
+            return {'type': 'tool_result', 'tool_use_id': call.id, 'content': f'unknown tool {call.name}', 'is_error': True}
+        self._events.append({'type': 'progress', 'text': f'asking {tool.server}: {tool.name}'})
+        arguments = call.input if isinstance(call.input, dict) else {}
+        result = await self._call_mcp(tool, arguments)
+        block: dict[str, Any] = {'type': 'tool_result', 'tool_use_id': call.id, 'content': result.claude_content()}
+        if result.is_error:
+            block['is_error'] = True
+        return block

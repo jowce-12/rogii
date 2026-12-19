@@ -32,8 +32,10 @@ INSTALL_TYPES = ('zip', 'file', 'msi', 'inno', 'nsis', 'winget', 'builtin')
 # cli:         one process per request; prompt on stdin or as an argument; stdout is the reply.
 # openai-http: a long-running server with an OpenAI-compatible chat endpoint.
 # stdio-agent: one process per request speaking JSON lines; may ask the caller's PC for information.
-# claude:      an agent built into the gateway: Claude with the declared client capabilities as tools.
-INTERFACE_TYPES = ('cli', 'openai-http', 'stdio-agent', 'claude')
+# claude:      an agent built into the gateway: Claude with the declared client capabilities
+#              and the tools of its MCP servers.
+# mcp:         an MCP server (stdio). Not an agent anyone calls: a tool source for `claude` agents.
+INTERFACE_TYPES = ('cli', 'openai-http', 'stdio-agent', 'claude', 'mcp')
 CLIENT_INTERFACES = ('cli', 'openai-http')
 ASKING_INTERFACES = ('stdio-agent', 'claude')
 PARAM_TYPES = ('str', 'int', 'float', 'bool')
@@ -138,7 +140,13 @@ class AgentSpec:
     startup_timeout_sec: float = 30.0
     params: dict[str, ParamSpec] = field(default_factory=dict)
     client_capabilities: tuple[str, ...] = ()
+    mcp_servers: tuple[str, ...] = ()
     allowed_users: tuple[str, ...] | None = None
+
+    @property
+    def is_agent(self) -> bool:
+        """Whether callers can use this entry directly (an MCP server is only a tool source)."""
+        return self.interface != 'mcp'
 
     @property
     def is_server_process(self) -> bool:
@@ -196,6 +204,7 @@ class AgentSpec:
             'runs_on': self.runs_on,
             'interface': self.interface,
             'client_capabilities': list(self.client_capabilities),
+            'mcp_servers': list(self.mcp_servers),
             'params': {
                 name: {
                     'type': spec.type,
@@ -229,6 +238,10 @@ class Catalog:
     def on(self, runs_on: str) -> list[AgentSpec]:
         """The agents that run on the server, or on the client."""
         return [agent for agent in self.agents.values() if agent.runs_on == runs_on]
+
+    def mcp_servers_for(self, agent: AgentSpec, user: str) -> list[str]:
+        """The MCP servers whose tools `agent` may use while working for `user`."""
+        return [server for server in agent.mcp_servers if self.agents[server].allows(user)]
 
     def client_document(self, user: str) -> dict[str, Any]:
         """The catalog a PC's local runtime receives: the client-run agents this user may use."""
@@ -314,6 +327,12 @@ def _parse_agent(raw: Any) -> AgentSpec:
             interface in CLIENT_INTERFACES,
             f'{where}: an agent that runs on the client must be one of {CLIENT_INTERFACES}',
         )
+    mcp_servers = raw.get('mcp_servers') or []
+    _require(
+        isinstance(mcp_servers, list) and all(isinstance(m, str) for m in mcp_servers),
+        f'{where}: mcp_servers must be a list of catalog ids',
+    )
+    _require(not mcp_servers or interface == 'claude', f'{where}: only claude agents can use mcp_servers')
 
     install = raw.get('install') or {}
     install_type = install.get('type')
@@ -369,6 +388,9 @@ def _parse_agent(raw: Any) -> AgentSpec:
     command = iface.get('command') or []
     prompt_via = iface.get('prompt_via', 'stdin')
     model = str(iface.get('model', ''))
+    if interface == 'mcp':
+        _require(not params or all(spec.default is not None for spec in params.values()),
+                 f'{where}: an MCP server is shared, so its parameters need defaults')  # fmt: skip
     if interface == 'claude':
         _require(not command, f'{where}: a claude agent has no command')
         _require(not params, f'{where}: a claude agent takes no parameters')
@@ -430,6 +452,7 @@ def _parse_agent(raw: Any) -> AgentSpec:
         startup_timeout_sec=float(iface.get('startup_timeout_sec', 30.0)),
         params=params,
         client_capabilities=tuple(capabilities),
+        mcp_servers=tuple(mcp_servers),
         allowed_users=tuple(users) if users is not None else None,
     )
 
@@ -447,6 +470,12 @@ def parse_catalog(raw: Any) -> Catalog:
         _require(agent.id not in agents, f'duplicate agent id {agent.id!r}')
         agents[agent.id] = agent
         raws[agent.id] = copy.deepcopy(item)
+    for agent in agents.values():
+        for server in agent.mcp_servers:
+            _require(
+                server in agents and agents[server].interface == 'mcp',
+                f'agent {agent.id!r}: mcp_servers entry {server!r} is not an mcp entry of this catalog',
+            )
     if any(agent.package_file for agent in agents.values()):
         _require(
             isinstance(repo_base, str)

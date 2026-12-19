@@ -8,8 +8,9 @@
 사용자 PC                                                  중앙 서버
  앱 / CLI (fleet.client)                                   게이트웨이 (fleet.gateway)
    │ A2A (127.0.0.1, 로컬 토큰)                              ├ 서버 실행 에이전트: exe·CLI·상주 서버·Claude
-   ▼                                                        ├ GET /agents, GET /client-catalog
- 로컬 런타임 (fleet.local_runtime) ── A2A (사용자 토큰) ──▶  └ 사용자 인증 · 에이전트별 접근 제한
+   ▼                                                        │    └ Claude 에이전트의 도구: MCP 서버 (DB·Jira 등)
+ 로컬 런타임 (fleet.local_runtime) ── A2A (사용자 토큰) ──▶  ├ GET /agents, GET /client-catalog
+                                                            └ 사용자 인증 · 에이전트별 접근 제한
    ├ PC 기능: system_info, list_roots, disk_usage,
    │          list_dir, read_file, screenshot (정책·폴더 범위·동의·감사 로그)
    └ PC 실행 에이전트 (동의 후 설치)
@@ -25,14 +26,48 @@
 
 그 밖에 PC 정보가 필요 없는 공용 에이전트(`mini-llm`, OpenAI 호환 상주 서버)도 같은 방식으로 씁니다.
 
+## MCP 서버 — Claude 에이전트의 도구로 붙이기
+
+MCP 서버(사내 DB, Jira 등)는 사용자가 직접 부르는 에이전트가 아니라 **`claude` 에이전트의 도구**로 붙습니다.
+
+사용 시나리오 (`db-helper` 예):
+
+1. 사용자가 로컬 런타임에 자연어로 요청: `ask db-helper "지난주 장애 건 정리하고, 내 디스크가 꽉 찬 것과 관련 있는지 봐줘"`
+2. 게이트웨이의 Claude가 `incident-db` MCP 서버의 도구(`search_incidents`, `get_incident`)로 서버 쪽 데이터를 조회 — 사용자에게 묻지 않음
+3. 같은 답을 만드는 도중 PC의 로그 파일이 필요하면 PC 기능(`read_file`)을 요청 → PC가 정책대로 처리하고 필요하면 사용자에게 확인
+4. 결과가 사용자에게 스트리밍됨
+
+카탈로그 예:
+```yaml
+- id: incident-db                     # MCP 서버: 패키지로 배포, 게이트웨이 옆에서 stdio로 실행
+  runs_on: server
+  package: {file: incident-db-1.0.0.zip, sha256: ...}
+  install: {type: zip}
+  interface: {type: mcp, command: ["{install_dir}/incident-db.exe"], timeout_sec: 30}
+  allowed_users: [alice]              # 이 서버의 도구를 쓸 수 있는 사용자 (생략 시 전원)
+- id: db-helper                       # 사용자가 부르는 에이전트
+  runs_on: server
+  install: {type: builtin}
+  interface: {type: claude, model: claude-opus-5-5}
+  mcp_servers: [incident-db]          # 이 에이전트가 쓰는 MCP 서버들
+  client_capabilities: [list_roots, list_dir, read_file]
+```
+
+- MCP 서버는 처음 쓸 때 설치·시작되고, 모든 세션이 연결 하나를 같이 씁니다. 프로세스가 죽으면 다음 호출에서 다시 띄우고, 게이트웨이가 종료되면 함께 내립니다.
+- Claude에게는 도구가 `<서버>__<도구>` 이름(예: `incident-db__search_incidents`)과 서버가 공개한 입력 스키마로 보입니다.
+- **접근 제한은 MCP 서버 단위로도 적용됩니다.** 사용자가 쓸 수 없는 MCP 서버의 도구는 그 사용자의 세션에 아예 들어가지 않습니다.
+- MCP 서버 항목은 `/agents` 목록에 나오지 않고 A2A로 직접 호출할 수도 없습니다(404).
+- 데모의 `incident-db`는 MCP Python SDK 2.x(`MCPServer`)로 만든 대역입니다. 도구에서 `ToolError`를 던져야 오류 메시지가 모델에게 전달됩니다.
+
 ## 바로 돌려보기
 
 Python 3.11 이상이 필요합니다.
 
 ```bash
 pip install -r requirements.txt
-python demo/run_demo.py     # 패키지 저장소 + 게이트웨이 + alice PC의 로컬 런타임을 띄워 전 과정을 시연하고 정리
-python -m pytest -q         # 60개 테스트
+python demo/run_demo.py                 # 패키지 저장소 + 게이트웨이 + alice PC의 로컬 런타임을 띄워 시연하고 정리
+python demo/run_demo.py --with-claude   # Claude 에이전트(db-helper의 MCP 사용 포함)까지 — 게이트웨이에 Claude 자격증명 필요
+python -m pytest -q                     # 70개 테스트
 ```
 
 데모 에이전트(`demo/agents/`)는 어느 OS에서나 돌도록 파이썬 스크립트로 만든 대역입니다. 실제로는 그 자리에 `.exe`를 둡니다.
@@ -81,7 +116,8 @@ python -m pytest -q         # 60개 테스트
 | `cli` | 요청마다 프로세스 실행, 프롬프트는 stdin 또는 인자, stdout이 답 | 서버·PC |
 | `openai-http` | 상주 서버를 띄워 두고 `/v1/chat/completions`로 중계 | 서버·PC |
 | `stdio-agent` | 요청마다 프로세스 실행, JSON 줄 프로토콜로 **작업 중 PC 정보 요청 가능** | 서버 |
-| `claude` | 게이트웨이 내장. Claude(`claude-opus-5-5`)가 선언된 PC 기능을 도구로 씀 | 서버 |
+| `claude` | 게이트웨이 내장. Claude(`claude-opus-5-5`)가 MCP 서버 도구와 선언된 PC 기능을 도구로 씀 | 서버 |
+| `mcp` | MCP 서버(stdio). 직접 호출하는 에이전트가 아니라 `claude` 에이전트의 도구 공급원 | 서버 |
 
 기존 `.exe`가 작업 중 PC 정보를 요청하게 하려면 `stdio-agent` 프로토콜(stdin/stdout JSON 줄)을 말하게 하면 됩니다.
 형식은 `fleet/adapters.py`의 `StdioAgentSession` 주석에, 예시는 `demo/agents/pc-doctor/pc_doctor.py`에 있습니다.
@@ -119,9 +155,10 @@ PC 정보 요청은 PC가 먼저 연 연결 위로 오므로 **PC에 들어오�
 
 | 항목 | 상태 |
 |---|---|
-| ①②③ 전 흐름, 정책·범위·동의·감사, 우회 호출 거절, 접근 제한, 대기 시간 제한, 취소, 종료 정리 | Linux에서 실행해 확인 (데모 + 테스트 60개) |
-| 각 보호 장치(선언 확인 ×2, 범위, 정책 거부, 설치 동의, 필수 확장, 대기 만료) | 하나씩 제거한 사본에서 해당 테스트가 실패함을 확인 |
-| `pc-assistant`(Claude)의 일시정지·재개 루프 | 대역 클라이언트로만 확인 — **실제 Claude API 호출은 미검증** |
+| ①②③ 전 흐름, 정책·범위·동의·감사, 우회 호출 거절, 접근 제한, 대기 시간 제한, 취소, 종료 정리 | Linux에서 실행해 확인 (데모 + 테스트 70개) |
+| MCP: 실제 MCP 서버(SDK 2.4) 시작·도구 목록·호출·오류 전달, PC 기능과 한 답변 안에서 함께 사용, 크래시 후 재시작, 종료 정리 | 테스트로 확인 (모델만 대역) |
+| 각 보호 장치(선언 확인 ×2, 범위, 정책 거부, 설치 동의, 필수 확장, 대기 만료, MCP 접근 제한, MCP 직접 호출 차단, 죽은 MCP 연결 폐기) | 하나씩 제거한 사본에서 해당 테스트가 실패함을 확인 |
+| `claude` 에이전트(`db-helper`, `pc-assistant`)의 루프 | 대역 클라이언트로만 확인 — **실제 Claude API 호출은 미검증** |
 | Windows 전반 (경로, 프로세스 트리 종료, cp949 파이프 등) | **미검증** — 코드는 분기해 두었으나 Windows에서 실행하지 못함 |
 | `screenshot` (PowerShell), `msi`/`inno`/`nsis`/`winget` 설치, Authenticode 확인 | **미검증** — Windows 전용 코드, 실행해보지 못함 |
 
@@ -134,7 +171,8 @@ PC 정보 요청은 PC가 먼저 연 연결 위로 오므로 **PC에 들어오�
 
 ## 아직 없는 것
 
-- MCP 서버 어댑터 (MCP 도구를 `claude` 에이전트의 도구로 붙이는 방식이 자연스러운 다음 단계)
+- MCP 도구를 사용자가 구조화된 호출로 직접 쓰는 방식 (지금은 `claude` 에이전트를 통해서만 씀)
+- 원격(HTTP) MCP 서버와 그 인증, PC에서 도는 MCP 서버
 - 사내 SSO(OIDC) 연동 — 지금은 게이트웨이가 발급한 토큰
 - 작업 저장소 영속화(지금은 메모리), 게이트웨이 다중 인스턴스
 - 장치 조회 같은 추가 PC 기능 — `fleet/protocol.py`에 명세 하나, `fleet/capabilities.py`에 함수 하나를 추가하면 됨

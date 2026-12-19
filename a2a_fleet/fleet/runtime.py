@@ -254,6 +254,16 @@ class AgentHost:
             argv, work_dir, self.root / 'logs' / f'{agent.id}.log', agent.timeout_sec
         )
 
+    def server_command(self, agent_id: Any) -> tuple[list[str], Path]:
+        """Command line and working folder of an installed MCP server, with its default parameters."""
+        agent = self.catalog.get(agent_id)
+        if agent.interface != 'mcp':
+            raise OperationError(f'{agent.id} is not an MCP server')
+        if not self.is_installed(agent):
+            raise OperationError(f'{agent.id} is not installed on this host')
+        install_dir = Path(self._installed[agent.id]['install_dir'])
+        return self.argv(agent, agent.resolve_params(None)), install_dir
+
     def argv(self, agent: AgentSpec, values: dict[str, Any]) -> list[str]:
         """The command line for an agent, with the host's own placeholders filled in."""
         install_dir = self._installed[agent.id]['install_dir']

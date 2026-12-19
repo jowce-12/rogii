@@ -177,7 +177,10 @@ async def _list(base_url: str, token: str) -> int:
     for agent in response.json()['agents']:
         where = agent['runs_on'] + (f' ({agent["state"]})' if 'state' in agent else '')
         uses = ', '.join(agent.get('client_capabilities') or [])
+        servers = ', '.join(agent.get('mcp_servers') or [])
         print(f'{agent["id"]:<16} {where:<26} {agent["description"]}')
+        if servers:
+            print(f'{"":<16} uses MCP servers: {servers}')
         if uses:
             print(f'{"":<16} may ask this PC for: {uses}')
     return 0

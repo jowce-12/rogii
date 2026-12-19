@@ -63,7 +63,8 @@ from fleet.a2a_app import (
 )
 from fleet.adapters import AdapterError, StdioAgentSession
 from fleet.catalog import AgentSpec, Catalog, CatalogError, load_catalog
-from fleet.installer import InstallError
+from fleet.installer import InstallError, Progress
+from fleet.mcp_adapter import McpPool, McpUnavailable
 from fleet.protocol import CAPABILITY_REQUEST, CAPABILITY_RESULT, EXTENSION_URI, PARAMS, data_part, find_data
 from fleet.runtime import AgentHost, OperationError, check_prompt
 
@@ -229,7 +230,8 @@ class ServerAgentExecutor(AgentExecutor):
                 return
             work_dir.mkdir(parents=True, exist_ok=True)
             if self._agent.interface == 'claude':
-                session: Session = self._gateway.claude_session(self._agent, prompt, files)
+                user = context.call_context.user.user_name
+                session: Session = await self._gateway.claude_session(self._agent, prompt, files, user, progress)
             else:
                 raw = await asyncio.to_thread(host.open_stdio, self._agent.id, params, work_dir)
                 session = StdioSession(raw)
@@ -242,7 +244,7 @@ class ServerAgentExecutor(AgentExecutor):
             cancel.set()
             shutil.rmtree(work_dir, ignore_errors=True)
             raise
-        except (InstallError, OperationError, AdapterError) as exc:
+        except (InstallError, OperationError, AdapterError, McpUnavailable) as exc:
             shutil.rmtree(work_dir, ignore_errors=True)
             logger.warning('%s failed: %s', self._agent.id, exc)
             await updater.failed(self._say(updater, str(exc)))
@@ -447,6 +449,7 @@ class Gateway:
         self.public_url = public_url.rstrip('/')
         self.park_timeout = park_timeout
         self.host = AgentHost(catalog, self.root)
+        self.mcp = McpPool(self.host)
         self._parked: dict[str, Run] = {}
         self._background: set[asyncio.Task[None]] = set()
         self._claude_client_factory = claude_client_factory
@@ -454,6 +457,8 @@ class Gateway:
         self._apps: dict[str, ASGIApp] = {}
         task_store = InMemoryTaskStore()
         for agent in catalog.on('server'):
+            if not agent.is_agent:
+                continue  # an MCP server is a tool source, not something callers address
             card = self.card(agent)
             handler = DefaultRequestHandler(
                 agent_executor=ServerAgentExecutor(agent, self),
@@ -477,7 +482,7 @@ class Gateway:
                     id=agent.id,
                     name=agent.id,
                     description=agent.description or agent.id,
-                    tags=[agent.interface, 'server'],
+                    tags=[agent.interface, 'server', *(f'mcp:{server}' for server in agent.mcp_servers)],
                 )
             ],
         )
@@ -492,9 +497,15 @@ class Gateway:
         set_endpoint(card, f'{self.public_url}/agents/{agent.id}/', 'Per-user token issued by the gateway.')
         return card
 
-    def claude_session(self, agent: AgentSpec, prompt: str, files: list[dict[str, Any]]) -> Session:
-        """A session of a `claude` agent; the API client is created on first use."""
+    async def claude_session(
+        self, agent: AgentSpec, prompt: str, files: list[dict[str, Any]], user: str, progress: Progress
+    ) -> Session:
+        """A session of a `claude` agent, with the MCP tools this user may use."""
         from fleet.claude_agent import ClaudeSession  # noqa: PLC0415
+
+        tools = []
+        for server in self.catalog.mcp_servers_for(agent, user):
+            tools += await self.mcp.tools(server, progress)
 
         if self._claude_client is None:
             if self._claude_client_factory is not None:
@@ -503,7 +514,7 @@ class Gateway:
                 import anthropic  # noqa: PLC0415
 
                 self._claude_client = anthropic.AsyncAnthropic()
-        return ClaudeSession(agent, prompt, files, self._claude_client)
+        return ClaudeSession(agent, prompt, files, self._claude_client, tools, self.mcp.call)
 
     # --- runs waiting on a PC -----------------------------------------------
 
@@ -557,7 +568,7 @@ class Gateway:
         user = self._user(request.scope)
         agents = []
         for agent in self.catalog.agents.values():
-            if not agent.allows(user):
+            if not agent.is_agent or not agent.allows(user):
                 continue
             entry = agent.summary()
             if agent.runs_on == 'server':
@@ -581,6 +592,7 @@ class Gateway:
                     run = self.unpark(task_id)
                     if run is not None:
                         await self.finish(run)
+                await self.mcp.close()
                 await asyncio.to_thread(self.host.stop_all)
 
         return Starlette(
