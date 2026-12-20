@@ -9,6 +9,10 @@ If the runtime is already running it only opens the browser screens; otherwise
 it starts the runtime and opens them once it is up. Starting it again therefore
 never makes a second copy.
 
+The packaged .exe also runs Python agents on the PC (the demo agents, which
+catalogs launch as `{python} script.py`) with the interpreter inside it, so the
+PC needs no Python of its own:  a2a-fleet-local --run-python script.py [args]
+
 Defaults, when not given:
     config  local.yaml next to the .exe, else %APPDATA%\\a2a-fleet\\local.yaml
             (~/.config/a2a-fleet/local.yaml elsewhere)
@@ -21,6 +25,7 @@ import argparse
 import logging
 import logging.handlers
 import os
+import runpy
 import sys
 import threading
 import time
@@ -104,8 +109,23 @@ def _open_existing(base_url: str, root: Path) -> None:
     webbrowser.open(response.json()['url'])
 
 
+RUN_PYTHON = '--run-python'
+
+
+def run_python(args: list[str]) -> None:
+    """Runs a Python script as `python script.py args` would, with this program's interpreter."""
+    script = Path(args[0]).resolve()
+    sys.argv = [str(script), *args[1:]]
+    sys.path.insert(0, str(script.parent))
+    runpy.run_path(str(script), run_name='__main__')
+
+
 def main(argv: list[str] | None = None) -> None:
     """Starts the local runtime, or opens the one already running."""
+    given = sys.argv[1:] if argv is None else argv
+    if len(given) >= 2 and given[0] == RUN_PYTHON:
+        run_python(given[1:])
+        return
     parser = argparse.ArgumentParser(prog='a2a-fleet-local', description=__doc__.splitlines()[0])
     parser.add_argument('--config', type=Path, help='local config (YAML)')
     parser.add_argument('--root', type=Path, help='folder for agents, audit log, token and logs')

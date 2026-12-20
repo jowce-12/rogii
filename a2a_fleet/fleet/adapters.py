@@ -1,16 +1,19 @@
 """Adapters that run an agent which knows nothing about A2A.
 
-`invoke_cli` and `invoke_openai_http` are blocking generators of text chunks.
-`StdioAgentSession` is a running process that can stop halfway to ask for
-something and continue once it has the answer. Callers run all of them in
-worker threads and forward what they produce as A2A events.
+`invoke_cli`, `invoke_openai_http` and `invoke_http` are blocking generators of
+text chunks. `StdioAgentSession` is a running process that can stop halfway to
+ask for something and continue once it has the answer; `AsyncStdioSession` is
+its face for asyncio code. Callers forward what they produce as A2A events.
 """
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
+import os
 import queue
+import re
 import subprocess
 import threading
 
@@ -20,6 +23,7 @@ from typing import Any
 
 import httpx
 
+from fleet.catalog import ENV_RE, PLACEHOLDER_RE
 from fleet.procs import group_options, tail, terminate
 
 
@@ -101,10 +105,13 @@ class StdioAgentSession:
          "capabilities": ["list_dir", ...]}
         {"type": "capability_result", "id": "...", "ok": true, "result": {...}, "files": [...]}
         {"type": "capability_result", "id": "...", "ok": false, "error": "..."}
+        {"type": "answer", "id": "...", "text": "..."}   the person's reply to a question
+        {"type": "answer", "id": "...", "text": null}    no reply (the person gave none)
 
     Agent to host:
         {"type": "output", "text": "..."}       part of the reply, streamed to the caller
         {"type": "progress", "text": "..."}     a status line
+        {"type": "question", "id": "...", "text": "..."}   ask the person something and wait
         {"type": "capability_request", "id": "...", "capability": "...", "args": {...}}
         {"type": "error", "message": "..."}
         {"type": "done"}                        (exiting with code 0 also ends the run)
@@ -186,3 +193,126 @@ class StdioAgentSession:
                 with contextlib.suppress(OSError):
                     stream.close()
         self._log.close()
+
+
+class AsyncStdioSession:
+    """A stdio agent run for asyncio code: every blocking step happens in a worker thread."""
+
+    def __init__(self, session: StdioAgentSession) -> None:
+        self._session = session
+
+    async def start(
+        self,
+        prompt: str,
+        params: dict[str, Any],
+        files: list[dict[str, Any]],
+        capabilities: list[str],
+        work_dir: Path,
+    ) -> None:
+        """Sends the start line."""
+        message = {
+            'type': 'start',
+            'prompt': prompt,
+            'params': params,
+            'files': files,
+            'capabilities': capabilities,
+            'work_dir': str(work_dir),
+        }
+        await asyncio.to_thread(self._session.send, message)
+
+    async def next_event(self) -> dict[str, Any]:
+        """The agent's next event."""
+        return await asyncio.to_thread(self._session.next_event)
+
+    async def provide(self, request_id: str, result: dict[str, Any], files: list[dict[str, Any]]) -> None:
+        """Answers a capability request."""
+        message = {'type': 'capability_result', 'id': request_id, **result, 'files': files}
+        await asyncio.to_thread(self._session.send, message)
+
+    async def answer(self, question_id: str, text: str | None) -> None:
+        """Answers a question the agent put to the person."""
+        await asyncio.to_thread(self._session.send, {'type': 'answer', 'id': question_id, 'text': text})
+
+    async def close(self) -> None:
+        """Stops the process."""
+        await asyncio.to_thread(self._session.close)
+
+
+WHOLE_PLACEHOLDER_RE = re.compile(r'^\{([a-z_][a-z0-9_]*)\}$')
+
+
+def fill_template(template: Any, values: dict[str, Any]) -> Any:
+    """Fills {placeholders} in a JSON-like template, value by value.
+
+    A string that is nothing but one placeholder takes the value with its own
+    type ("{limit}" becomes 5, not "5"); placeholders inside longer strings are
+    replaced as text. The result is a data structure, sent as JSON, so a prompt
+    full of quotes or braces cannot change the request's shape.
+    """
+    if isinstance(template, str):
+        whole = WHOLE_PLACEHOLDER_RE.fullmatch(template)
+        if whole:
+            return values[whole.group(1)]
+        return PLACEHOLDER_RE.sub(lambda match: _as_text(values[match.group(1)]), template)
+    if isinstance(template, dict):
+        return {key: fill_template(item, values) for key, item in template.items()}
+    if isinstance(template, list):
+        return [fill_template(item, values) for item in template]
+    return template
+
+
+def _as_text(value: Any) -> str:
+    if isinstance(value, bool):
+        return 'true' if value else 'false'
+    return str(value)
+
+
+def _pick(data: Any, path: str) -> Any:
+    for key in path.split('.') if path else []:
+        if isinstance(data, list) and key.isdigit() and int(key) < len(data):
+            data = data[int(key)]
+        elif isinstance(data, dict) and key in data:
+            data = data[key]
+        else:
+            raise AdapterError(f'the response has no {path!r}')
+    return data
+
+
+def invoke_http(
+    base_url: str,
+    request: dict[str, Any],
+    response_path: str,
+    values: dict[str, Any],
+    timeout: float,
+) -> Iterator[str]:
+    """Sends one request built from the catalog's template and yields the answer it holds."""
+    headers = {
+        name: ENV_RE.sub(lambda match: os.environ.get(match.group(1), ''), value)
+        for name, value in (request.get('headers') or {}).items()
+    }
+    query = {key: _as_text(value) for key, value in fill_template(request.get('query') or {}, values).items()}
+    body = request.get('body')
+    loopback = re.match(r'^https?://(127\.0\.0\.1|localhost|\[::1\])(:|$)', base_url) is not None
+    try:
+        # A program on this machine is never reached through a proxy; anything else follows the environment.
+        with httpx.Client(trust_env=not loopback, timeout=httpx.Timeout(timeout, connect=10.0)) as client:
+            response = client.request(
+                request.get('method', 'POST'),
+                base_url.rstrip('/') + request.get('path', '/'),
+                params=query or None,
+                json=fill_template(body, values) if body is not None else None,
+                headers=headers,
+            )
+    except httpx.HTTPError as exc:
+        raise AdapterError(f'request to agent failed: {exc}') from exc
+    if response.status_code >= 400:
+        raise AdapterError(f'agent answered HTTP {response.status_code}: {response.text[:400]}')
+    if not response_path:
+        yield response.text
+        return
+    try:
+        data = response.json()
+    except ValueError:
+        raise AdapterError('agent did not answer with JSON') from None
+    answer = _pick(data, response_path)
+    yield answer if isinstance(answer, str) else json.dumps(answer, ensure_ascii=False)

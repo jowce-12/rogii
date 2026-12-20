@@ -9,6 +9,8 @@ const CAPABILITY_LABELS = {
   list_dir: '폴더 목록',
   read_file: '파일 읽기',
   screenshot: '화면 캡처',
+  mcp_tools: 'PC 도구 목록',
+  mcp_call: 'PC 도구 실행',
 };
 const STATE_LABELS = {
   'not-installed': '설치 안 됨',
@@ -103,7 +105,10 @@ function renderAgents() {
 
     const notes = [];
     if (agent.state) notes.push(STATE_LABELS[agent.state] || agent.state);
-    if (agent.mcp_servers && agent.mcp_servers.length) notes.push(`MCP: ${agent.mcp_servers.join(', ')}`);
+    const onPc = agent.pc_mcp_servers || [];
+    const onServer = (agent.mcp_servers || []).filter((s) => !onPc.includes(s));
+    if (onServer.length) notes.push(`MCP: ${onServer.join(', ')}`);
+    if (onPc.length) notes.push(`PC 도구: ${onPc.join(', ')}`);
     if (agent.client_capabilities && agent.client_capabilities.length) {
       notes.push(`PC 정보: ${agent.client_capabilities.map((c) => CAPABILITY_LABELS[c] || c).join(', ')}`);
     }
@@ -185,6 +190,15 @@ function describeArgs(detail) {
   if (detail.kind === 'install') {
     if (detail.description) rows.push(['설명', detail.description]);
     rows.push(['버전', detail.version]);
+    if (detail.used_by) rows.push(['사용하는 에이전트', detail.used_by]);
+    return rows;
+  }
+  if (detail.kind === 'mcp_call') {
+    const args = detail.args || {};
+    rows.push(['도구', `${args.server}: ${args.tool}`]);
+    for (const [key, value] of Object.entries(args.arguments || {})) {
+      rows.push([key, typeof value === 'string' ? value : JSON.stringify(value)]);
+    }
     return rows;
   }
   const args = detail.args || {};
@@ -201,12 +215,22 @@ function consentCard(question) {
   const detail = question.detail || {};
   const install = detail.kind === 'install';
   const card = el('div', 'card consent');
-  card.append(el('div', 'card-title', install
-    ? `설치 요청 · ${detail.agent} ${detail.version}`
-    : `PC 정보 요청 · ${CAPABILITY_LABELS[detail.capability] || detail.capability}`));
-  card.append(el('p', 'card-note muted', install
-    ? '이 에이전트를 이 PC에 설치해 실행합니다.'
-    : `요청한 에이전트: ${detail.agent} (서버에서 실행). 허용하면 결과가 그 에이전트에게 전달되며, 이번 한 번에만 적용됩니다.`));
+  let title;
+  let note;
+  if (install) {
+    title = `설치 요청 · ${detail.agent} ${detail.version}`;
+    note = detail.used_by
+      ? `${detail.used_by} 에이전트가 쓰는 도구(MCP 서버)를 이 PC에 설치해 실행합니다. 도구를 실제로 쓸 때마다 다시 묻습니다(PC 설정에 따라).`
+      : '이 에이전트를 이 PC에 설치해 실행합니다.';
+  } else if (detail.kind === 'mcp_call') {
+    title = `PC 도구 실행 · ${(detail.args || {}).server}`;
+    note = `요청한 에이전트: ${detail.agent} (서버에서 실행). 허용하면 이 PC에서 도구를 실행하고 결과를 그 에이전트에게 전달하며, 이번 한 번에만 적용됩니다.`;
+  } else {
+    title = `PC 정보 요청 · ${CAPABILITY_LABELS[detail.capability] || detail.capability}`;
+    note = `요청한 에이전트: ${detail.agent} (서버에서 실행). 허용하면 결과가 그 에이전트에게 전달되며, 이번 한 번에만 적용됩니다.`;
+  }
+  card.append(el('div', 'card-title', title));
+  card.append(el('p', 'card-note muted', note));
   const rows = describeArgs(detail);
   if (rows.length) {
     const list = el('dl', 'card-details');

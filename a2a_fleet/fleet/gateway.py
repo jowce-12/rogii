@@ -43,7 +43,6 @@ from a2a.types import (
     AgentCard,
     AgentExtension,
     AgentSkill,
-    Part,
     TaskState,
 )
 from starlette.applications import Starlette
@@ -62,20 +61,30 @@ from fleet.a2a_app import (
     set_endpoint,
     token_digest,
 )
-from fleet.adapters import AdapterError, StdioAgentSession
+from fleet.adapters import AdapterError, AsyncStdioSession
+from fleet.attachments import AttachmentError, save_files
 from fleet.catalog import MODEL_INTERFACES, AgentSpec, Catalog, CatalogError, load_catalog
 from fleet.installer import InstallError, Progress
 from fleet.mcp_adapter import McpHttpProxy, McpPool, McpUnavailable
-from fleet.protocol import CAPABILITY_REQUEST, CAPABILITY_RESULT, EXTENSION_URI, PARAMS, data_part, find_data
+from fleet.protocol import (
+    CAPABILITY_REQUEST,
+    CAPABILITY_RESULT,
+    EXTENSION_URI,
+    MCP_REQUESTS,
+    PARAMS,
+    data_part,
+    find_data,
+)
 from fleet.runtime import AgentHost, OperationError, check_prompt
 
 
 logger = logging.getLogger('fleet.gateway')
 
-MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024
 DEFAULT_PARK_TIMEOUT = 300.0
 DEFAULT_CONVERSATION_IDLE = 900.0
 DEFAULT_CONVERSATIONS_PER_USER = 4
+# Agents that take one request and give one reply, with no session in between.
+ONE_SHOT = ('cli', 'openai-http', 'http')
 
 
 class BadRequest(ValueError):
@@ -92,23 +101,6 @@ class Session(Protocol):
     async def next_event(self) -> dict[str, Any]: ...
     async def provide(self, request_id: str, result: dict[str, Any], files: list[dict[str, Any]]) -> None: ...
     async def close(self) -> None: ...
-
-
-class StdioSession:
-    """Async face of a stdio agent process."""
-
-    def __init__(self, session: StdioAgentSession) -> None:
-        self._session = session
-
-    async def next_event(self) -> dict[str, Any]:
-        return await asyncio.to_thread(self._session.next_event)
-
-    async def provide(self, request_id: str, result: dict[str, Any], files: list[dict[str, Any]]) -> None:
-        message = {'type': 'capability_result', 'id': request_id, **result, 'files': files}
-        await asyncio.to_thread(self._session.send, message)
-
-    async def close(self) -> None:
-        await asyncio.to_thread(self._session.close)
 
 
 @dataclass
@@ -132,6 +124,7 @@ class Run:
     session: Session
     work_dir: Path
     conversation: Conversation | None = None
+    user: str = ''
     artifact_id: str = field(default_factory=lambda: secrets.token_hex(8))
     chunks_sent: int = 0
     pending: dict[str, Any] | None = None
@@ -161,35 +154,6 @@ class Users:
     def authenticate(self, token: str) -> str | None:
         """The user a token belongs to, if any."""
         return self._by_digest.get(token_digest(token))
-
-
-def _safe_name(name: str, index: int) -> str:
-    base = re.sub(r'[^A-Za-z0-9._-]', '_', Path(name or '').name).lstrip('.')[:100]
-    return base or f'file-{index}'
-
-
-def save_files(parts: list[Part], dest: Path) -> list[dict[str, Any]]:
-    """Writes the raw file parts of a message into `dest` and describes them for the agent."""
-    files: list[dict[str, Any]] = []
-    total = 0
-    for index, part in enumerate(parts):
-        if part.HasField('url'):
-            raise BadRequest('the gateway does not fetch URLs; attach the file itself')
-        if not part.HasField('raw'):
-            continue
-        total += len(part.raw)
-        if total > MAX_ATTACHMENT_BYTES:
-            raise BadRequest(f'attachments exceed {MAX_ATTACHMENT_BYTES} bytes')
-        dest.mkdir(parents=True, exist_ok=True)
-        name = _safe_name(part.filename, index)
-        target = dest / name
-        while target.exists():
-            target = dest / f'{secrets.token_hex(2)}-{name}'
-        target.write_bytes(part.raw)
-        files.append(
-            {'name': part.filename or name, 'path': str(target), 'media_type': part.media_type or 'application/octet-stream'}
-        )
-    return files
 
 
 class ServerAgentExecutor(AgentExecutor):
@@ -224,9 +188,9 @@ class ServerAgentExecutor(AgentExecutor):
             params = find_data(parts, PARAMS)
             self._agent.resolve_params(params)
             files = save_files(parts, work_dir / 'attachments')
-            if files and self._agent.interface in ('cli', 'openai-http'):
+            if files and self._agent.interface in ONE_SHOT:
                 raise BadRequest(f'{self._agent.id} does not take attachments')
-        except (BadRequest, CatalogError) as exc:
+        except (BadRequest, AttachmentError, CatalogError) as exc:
             shutil.rmtree(work_dir, ignore_errors=True)
             await updater.reject(self._say(updater, str(exc)))
             return
@@ -244,7 +208,7 @@ class ServerAgentExecutor(AgentExecutor):
         host = self._gateway.host
         try:
             await asyncio.to_thread(host.ensure, self._agent.id, progress, cancel)
-            if self._agent.interface in ('cli', 'openai-http'):
+            if self._agent.interface in ONE_SHOT:
                 await self._one_shot(prompt, params, updater, cancel)
                 shutil.rmtree(work_dir, ignore_errors=True)
                 return
@@ -257,10 +221,11 @@ class ServerAgentExecutor(AgentExecutor):
                 )
                 session: Session = conversation.session
             else:
-                raw = await asyncio.to_thread(host.open_stdio, self._agent.id, params, work_dir)
-                session = StdioSession(raw)
+                session = AsyncStdioSession(await asyncio.to_thread(host.open_stdio, self._agent.id, params, work_dir))
                 try:
-                    await session_start(raw, prompt, self._agent, params, files, work_dir)
+                    await session.start(
+                        prompt, self._agent.resolve_params(params), files, list(self._agent.client_capabilities), work_dir
+                    )
                 except BaseException:
                     await session.close()
                     raise
@@ -283,7 +248,12 @@ class ServerAgentExecutor(AgentExecutor):
             await updater.failed(self._say(updater, _describe_error(exc)))
             return
         run = Run(
-            task_id=context.task_id, agent=self._agent, session=session, work_dir=work_dir, conversation=conversation
+            task_id=context.task_id,
+            agent=self._agent,
+            session=session,
+            work_dir=work_dir,
+            conversation=conversation,
+            user=user,
         )
         await self._pump(run, updater, context.requested_extensions)
 
@@ -331,6 +301,19 @@ class ServerAgentExecutor(AgentExecutor):
 
     async def _resume(self, run: Run, context: RequestContext, updater: TaskUpdater) -> None:
         assert context.message is not None and run.pending is not None
+        if run.pending.get('kind') == 'question':
+            # The person's reply to a question the agent asked: plain text.
+            question_id = run.pending['id']
+            run.pending = None
+            await updater.start_work()
+            try:
+                await run.session.answer(question_id, get_message_text(context.message) or None)
+            except Exception as exc:
+                await self._gateway.end_run(run)
+                await updater.failed(self._say(updater, _describe_error(exc)))
+                return
+            await self._pump(run, updater, context.requested_extensions)
+            return
         answer = find_data(list(context.message.parts), CAPABILITY_RESULT)
         if answer is None or answer.get('request_id') != run.pending['request_id']:
             await self._gateway.end_run(run)
@@ -338,7 +321,7 @@ class ServerAgentExecutor(AgentExecutor):
             return
         try:
             files = save_files(list(context.message.parts), run.work_dir / 'from-client')
-        except BadRequest as exc:
+        except AttachmentError as exc:
             answer, files = {'ok': False, 'error': str(exc)}, []
         result = (
             {'ok': True, 'result': answer.get('result')}
@@ -394,6 +377,13 @@ class ServerAgentExecutor(AgentExecutor):
                         )
                     )
                     return
+                elif kind == 'question' and hasattr(run.session, 'answer'):
+                    # Any caller can answer this one, so it needs no extension: a plain text question.
+                    run.pending = {'kind': 'question', 'id': str(event.get('id') or secrets.token_hex(4))}
+                    self._gateway.park(run)
+                    parked = True
+                    await updater.requires_input(self._say(updater, str(event.get('text') or 'The agent has a question.')))
+                    return
                 elif kind == 'error':
                     await updater.failed(self._say(updater, str(event.get('message') or 'the agent reported an error')))
                     return
@@ -423,37 +413,23 @@ class ServerAgentExecutor(AgentExecutor):
         name = event.get('capability')
         request_id = str(event.get('id') or secrets.token_hex(4))
         args = event.get('args') or {}
-        problem = None
-        if name not in run.agent.client_capabilities:
+        if not isinstance(args, dict):
+            problem: str | None = 'capability arguments must be an object'
+        elif name in MCP_REQUESTS:
+            on_pc = self._gateway.catalog.mcp_servers_for(run.agent, run.user, runs_on='client')
+            problem = None if args.get('server') in on_pc else (
+                f'MCP server {args.get("server")!r} on the PC is not available to {run.agent.id} for this user'
+            )
+        elif name not in run.agent.client_capabilities:
             problem = f'{name!r} is not declared for {run.agent.id} in the catalog'
-        elif EXTENSION_URI not in requested_extensions:
+        else:
+            problem = None
+        if problem is None and EXTENSION_URI not in requested_extensions:
             problem = 'the caller cannot answer client capability requests'
-        elif not isinstance(args, dict):
-            problem = 'capability arguments must be an object'
         if problem:
             await run.session.provide(request_id, {'ok': False, 'error': problem}, [])
             return None
         return {'request_id': request_id, 'agent': run.agent.id, 'capability': name, 'args': args}
-
-
-async def session_start(
-    session: StdioAgentSession,
-    prompt: str,
-    agent: AgentSpec,
-    params: dict[str, Any] | None,
-    files: list[dict[str, Any]],
-    work_dir: Path,
-) -> None:
-    """Sends a stdio agent its start line."""
-    message = {
-        'type': 'start',
-        'prompt': prompt,
-        'params': agent.resolve_params(params),
-        'files': files,
-        'capabilities': list(agent.client_capabilities),
-        'work_dir': str(work_dir),
-    }
-    await asyncio.to_thread(session.send, message)
 
 
 def _describe_error(exc: Exception) -> str:
@@ -529,13 +505,16 @@ class Gateway:
                 )
             ],
         )
-        if agent.client_capabilities:
+        if self.catalog.asks_pc(agent):
             extension = AgentExtension(
                 uri=EXTENSION_URI,
                 required=True,
                 description='May pause to ask the calling PC for local information; call through a local runtime.',
             )
-            extension.params.update({'capabilities': list(agent.client_capabilities)})
+            extension.params.update({
+                'capabilities': list(agent.client_capabilities),
+                'mcp_servers': [s for s in agent.mcp_servers if self.catalog.get(s).runs_on == 'client'],
+            })
             card.capabilities.extensions.append(extension)
         set_endpoint(card, f'{self.public_url}/agents/{agent.id}/', 'Per-user token issued by the gateway.')
         return card
@@ -547,7 +526,7 @@ class Gateway:
         from fleet.claude_agent import ClaudeSession  # noqa: PLC0415
 
         tools = []
-        for server in self.catalog.mcp_servers_for(agent, user):
+        for server in self.catalog.mcp_servers_for(agent, user, runs_on='server'):
             tools += await self.mcp.tools(server, progress)
 
         if self._claude_client is None:
@@ -557,7 +536,15 @@ class Gateway:
                 import anthropic  # noqa: PLC0415
 
                 self._claude_client = anthropic.AsyncAnthropic()
-        return ClaudeSession(agent, prompt, files, self._claude_client, tools, self.mcp.call)
+        return ClaudeSession(
+            agent,
+            prompt,
+            files,
+            self._claude_client,
+            tools,
+            self.mcp.call,
+            client_mcp=self.catalog.mcp_servers_for(agent, user, runs_on='client'),
+        )
 
     async def pi_session(
         self,
@@ -572,7 +559,7 @@ class Gateway:
         from fleet.pi_agent import PiSession, find_pi  # noqa: PLC0415
 
         command = find_pi(self.pi_command)
-        servers = self.catalog.mcp_servers_for(agent, user)
+        servers = self.catalog.mcp_servers_for(agent, user, runs_on='server')
         for server_id in servers:
             await self.mcp.tools(server_id, progress)  # started before pi connects, shared by every run
         await self.mcp_proxy.start()
@@ -585,10 +572,10 @@ class Gateway:
             models_file=self.pi_models,
             run_dir=folder,
             bridge_timeout=self.park_timeout + 60,
+            client_mcp=self.catalog.mcp_servers_for(agent, user, runs_on='client'),
         )
         try:
-            await session.start()
-            await session.ask(prompt, files)
+            await session.begin(prompt, files)
         except BaseException:
             await session.close()
             self.mcp_proxy.revoke(grant)
@@ -740,6 +727,7 @@ class Gateway:
             if not agent.is_agent or not agent.allows(user):
                 continue
             entry = agent.summary()
+            entry['mcp_servers'] = self.catalog.mcp_servers_for(agent, user)
             if agent.runs_on == 'server':
                 entry['url'] = f'{self.public_url}/agents/{agent.id}/'
             agents.append(entry)

@@ -22,9 +22,22 @@ An agent that may ask declares EXTENSION_URI in its card as a required
 extension, so the gateway rejects calls that do not come through a runtime
 able to answer. The request travels on the connection the PC opened, so the
 PC never has to accept an incoming connection.
+
+The same channel carries the tools of MCP servers that run on the PC, with
+two more request names (not capabilities of the policy table):
+
+    MCP_TOOLS  {"server": "pc-notes"}          -> {"tools": [...as the server lists them]}
+    MCP_CALL   {"server": ..., "tool": ..., "arguments": {...}}
+                                               -> {"result": CallToolResult as JSON}
+
+The PC installs the server on first use (with the person's consent), and runs
+each call by its own rule for that server (allow, ask or deny; ask by default).
 """
 
 from __future__ import annotations
+
+import hashlib
+import re
 
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -49,6 +62,12 @@ POLICIES = ('allow', 'ask', 'deny')
 
 # Name of the MCP server that carries client capabilities to pi agents (fleet.pi_bridge).
 PI_BRIDGE_SERVER = 'fleet-pc'
+
+# Requests for MCP servers that run on the PC (see the module docstring).
+MCP_TOOLS = 'mcp_tools'
+MCP_CALL = 'mcp_call'
+MCP_REQUESTS = (MCP_TOOLS, MCP_CALL)
+DEFAULT_MCP_POLICY = 'ask'
 
 
 @dataclass(frozen=True)
@@ -120,6 +139,14 @@ CAPABILITIES: dict[str, CapabilitySpec] = {
         ),
     )
 }
+
+
+def mcp_tool_name(server: str, tool: str) -> str:
+    """How an MCP tool is named to a model: server__tool, within the usual tool-name rules (64 characters)."""
+    name = re.sub(r'[^A-Za-z0-9_-]', '_', f'{server}__{tool}')
+    if len(name) > 64:
+        name = name[:55] + '_' + hashlib.sha256(name.encode()).hexdigest()[:8]
+    return name
 
 
 def find_data(parts: Sequence[Part], media_type: str) -> dict[str, Any] | None:

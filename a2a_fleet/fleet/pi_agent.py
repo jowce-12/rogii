@@ -5,11 +5,15 @@ that holds only this conversation's configuration:
 
 * the agent's MCP servers from the catalog (those this user may use), reached
   over HTTP through the gateway's shared connections (fleet.mcp_adapter.McpHttpProxy);
-* for agents that declare client capabilities, the `fleet-pc` bridge (fleet.pi_bridge),
-  whose tool calls come back to this session over a loopback channel and go to the
-  caller's PC like any other capability request;
+* for agents that declare client capabilities or MCP servers that run on the PC,
+  the `fleet-pc` bridge (fleet.pi_bridge), whose tool calls come back to this
+  session over a loopback channel and go to the caller's PC like any other
+  capability request;
 * an optional `models.json` from the gateway, to point a provider at another
   endpoint (an in-house GLM deployment, say).
+
+Before pi starts, the session asks the PC for the tools of each MCP server that
+runs there (an `mcp_tools` request), so the bridge can declare them to the model.
 
 The process lives as long as the conversation: each follow-up in the same A2A
 context is another prompt to the same pi session, so it remembers earlier turns.
@@ -39,7 +43,7 @@ from typing import Any
 
 from fleet.catalog import AgentSpec
 from fleet.procs import group_options, tail, terminate
-from fleet.protocol import PI_BRIDGE_SERVER
+from fleet.protocol import MCP_TOOLS, PI_BRIDGE_SERVER
 from fleet.runtime import OperationError
 
 
@@ -85,6 +89,7 @@ class PiSession:
         models_file: Path | None,
         run_dir: Path,
         bridge_timeout: float,
+        client_mcp: list[str] | tuple[str, ...] = (),
     ) -> None:
         self._agent = agent
         self._pi_command = pi_command
@@ -101,6 +106,20 @@ class PiSession:
         self._log_path = run_dir / 'pi-stderr.log'
         self._error: str | None = None
         self._settled = False
+        # MCP servers on the PC whose tools are still to be learned, and what was learned.
+        self._discover = list(client_mcp)
+        self._pc_tools: list[dict[str, Any]] = []
+        self._deferred: tuple[str, list[dict[str, Any]]] | None = None
+
+    # --- start ----------------------------------------------------------------
+
+    async def begin(self, prompt: str, files: list[dict[str, Any]]) -> None:
+        """Starts the first request: at once, or once the PC has said which tools it offers."""
+        if self._discover:
+            self._deferred = (prompt, files)
+            return
+        await self.start()
+        await self.ask(prompt, files)
 
     # --- start ----------------------------------------------------------------
 
@@ -123,9 +142,11 @@ class PiSession:
             }
             for server_id, url in self._mcp_urls.items()
         }
-        if self._agent.client_capabilities:
+        if self._agent.client_capabilities or self._pc_tools:
             self._listener = await asyncio.start_server(self._serve_bridge, '127.0.0.1', 0)
             port = self._listener.sockets[0].getsockname()[1]
+            tools_path = self._run_dir / 'pc-mcp-tools.json'
+            tools_path.write_text(json.dumps(self._pc_tools), encoding='utf-8')
             servers[PI_BRIDGE_SERVER] = {
                 'command': sys.executable,
                 'args': ['-m', 'fleet.pi_bridge'],
@@ -135,6 +156,7 @@ class PiSession:
                     'FLEET_BRIDGE_PORT': str(port),
                     'FLEET_BRIDGE_TOKEN': self._token,
                     'FLEET_BRIDGE_CAPABILITIES': ','.join(self._agent.client_capabilities),
+                    'FLEET_BRIDGE_PC_TOOLS': str(tools_path),
                 },
                 'exposure': 'direct',
                 # A call can wait for the person at the PC, up to the gateway's own limit.
@@ -239,6 +261,14 @@ class PiSession:
 
     async def next_event(self) -> dict[str, Any]:
         """The next thing to report: progress, output, a capability request, done or error."""
+        if self._discover:
+            server = self._discover[0]
+            return {
+                'type': 'capability_request',
+                'id': f'tools:{server}',
+                'capability': MCP_TOOLS,
+                'args': {'server': server},
+            }
         while True:
             try:
                 kind, item = await asyncio.wait_for(self._queue.get(), self._agent.timeout_sec)
@@ -246,6 +276,8 @@ class PiSession:
                 return {'type': 'error', 'message': f'pi sent nothing for {self._agent.timeout_sec:g}s'}
             if kind == 'capability':
                 return {'type': 'capability_request', **item}
+            if kind == 'progress':
+                return {'type': 'progress', 'text': item}
             if kind == 'exit':
                 if self._settled:
                     return {'type': 'done'}
@@ -285,9 +317,25 @@ class PiSession:
 
     async def provide(self, request_id: str, result: dict[str, Any], files: list[dict[str, Any]]) -> None:
         """Hands the PC's answer back to the bridge that is waiting for it."""
+        if request_id.startswith('tools:') and self._discover and request_id == f'tools:{self._discover[0]}':
+            await self._learn_tools(self._discover.pop(0), result)
+            return
         future = self._waiting.pop(request_id, None)
         if future is not None and not future.done():
             future.set_result({**result, 'files': files})
+
+    async def _learn_tools(self, server: str, result: dict[str, Any]) -> None:
+        if result.get('ok'):
+            tools = (result.get('result') or {}).get('tools') or []
+            self._pc_tools += [{**tool, 'server': server} for tool in tools if isinstance(tool, dict) and tool.get('name')]
+        else:
+            # The PC said no (or could not start the server): go on without its tools.
+            await self._queue.put(('progress', f'{server} is not available on this PC: {result.get("error", "refused")}'))
+        if not self._discover and self._deferred is not None:
+            prompt, files = self._deferred
+            self._deferred = None
+            await self.start()
+            await self.ask(prompt, files)
 
     async def close(self) -> None:
         """Stops pi (which stops the MCP servers it started) and the bridge channel."""

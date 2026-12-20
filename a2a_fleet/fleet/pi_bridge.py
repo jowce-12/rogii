@@ -1,35 +1,44 @@
 """MCP server that gives a pi agent the caller's PC, through the gateway.
 
-The gateway starts one per request, as an entry in that run's MCP config; pi
-starts the process. Each tool call travels over a loopback connection to the
-gateway, which asks the caller's PC exactly as it does for other agents (the
-PC's policy, folder scope, and the person's consent) and sends back the answer.
+The gateway starts one per conversation, as an entry in that run's MCP config;
+pi starts the process. It offers two kinds of tools:
+
+* the client capabilities the agent declared (list_dir, read_file, ...);
+* the tools of the agent's MCP servers that run on the caller's PC, under
+  `<server>__<tool>` names, with the schemas those servers published.
+
+Each call travels over a loopback connection to the gateway, which asks the
+caller's PC exactly as it does for other agents (the PC's policy, folder scope,
+and the person's consent) and sends back the answer.
 
 Configuration comes from the environment the gateway sets:
-    FLEET_BRIDGE_PORT          loopback port of this run's channel
-    FLEET_BRIDGE_TOKEN         secret that proves the call comes from this run
+    FLEET_BRIDGE_PORT          loopback port of this conversation's channel
+    FLEET_BRIDGE_TOKEN         secret that proves the call comes from this conversation
     FLEET_BRIDGE_CAPABILITIES  comma-separated capabilities the agent declared
+    FLEET_BRIDGE_PC_TOOLS      JSON file listing the PC's MCP tools (may be absent)
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import uuid
 
+from pathlib import Path
 from typing import Any
 
-from mcp.server.mcpserver import Image, MCPServer
-from mcp.server.mcpserver.exceptions import ToolError
+import mcp.types as types
 
-from fleet.protocol import CAPABILITIES, PI_BRIDGE_SERVER
+from mcp.server.lowlevel import Server
+from mcp.server.stdio import stdio_server
+
+from fleet.protocol import CAPABILITIES, MCP_CALL, PI_BRIDGE_SERVER, mcp_tool_name
 
 
-server = MCPServer(
-    PI_BRIDGE_SERVER,
-    instructions="Tools that look at the user's own PC. The PC decides whether to answer and may ask the user first.",
-)
+class Refused(Exception):
+    """The PC (or the gateway) did not answer the call."""
 
 
 async def _ask_pc(capability: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -48,59 +57,75 @@ async def _ask_pc(capability: str, args: dict[str, Any]) -> dict[str, Any]:
     finally:
         writer.close()
     if not line:
-        raise ToolError('the gateway closed the request')
+        raise Refused('the gateway closed the request')
     answer = json.loads(line)
     if not answer.get('ok'):
-        raise ToolError(f'refused or failed on the PC: {answer.get("error")}')
+        raise Refused(f'refused or failed on the PC: {answer.get("error")}')
     return answer
 
 
-async def system_info() -> dict:
-    return (await _ask_pc('system_info', {}))['result']
+def _text(value: str, error: bool = False) -> types.CallToolResult:
+    return types.CallToolResult(content=[types.TextContent(type='text', text=value)], is_error=error)
 
 
-async def list_roots() -> dict:
-    return (await _ask_pc('list_roots', {}))['result']
+def build_server(capabilities: list[str], pc_tools: list[dict[str, Any]]) -> Server:
+    """The bridge's MCP server for this conversation's capabilities and PC tools."""
+    tools = [
+        types.Tool(name=name, description=CAPABILITIES[name].description, input_schema=CAPABILITIES[name].input_schema())
+        for name in capabilities
+    ]
+    routes: dict[str, tuple[str, str]] = {}
+    for item in pc_tools:
+        name = mcp_tool_name(item['server'], item['name'])
+        routes[name] = (item['server'], item['name'])
+        schema = item.get('inputSchema') if isinstance(item.get('inputSchema'), dict) else {'type': 'object'}
+        description = f"[{item['server']}, on the user's PC] {item.get('description') or item['name']}"
+        tools.append(types.Tool(name=name, description=description[:1024], input_schema=schema))
+
+    async def list_tools(_ctx: Any, _params: Any) -> types.ListToolsResult:
+        return types.ListToolsResult(tools=tools)
+
+    async def call_tool(_ctx: Any, params: types.CallToolRequestParams) -> types.CallToolResult:
+        arguments = params.arguments or {}
+        try:
+            if params.name in routes:
+                server, tool = routes[params.name]
+                answer = await _ask_pc(MCP_CALL, {'server': server, 'tool': tool, 'arguments': arguments})
+                return types.CallToolResult.model_validate((answer.get('result') or {}).get('result'))
+            if params.name in capabilities:
+                answer = await _ask_pc(params.name, arguments)
+                content: list[Any] = [types.TextContent(type='text', text=json.dumps(answer.get('result'), ensure_ascii=False))]
+                for item in answer.get('files') or []:
+                    if str(item.get('media_type', '')).startswith('image/'):
+                        data = base64.b64encode(Path(item['path']).read_bytes()).decode('ascii')
+                        content.append(types.ImageContent(type='image', data=data, mime_type=item['media_type']))
+                return types.CallToolResult(content=content)
+            return _text(f'unknown tool {params.name}', error=True)
+        except (Refused, OSError, ValueError) as exc:
+            return _text(str(exc), error=True)
+
+    return Server(
+        PI_BRIDGE_SERVER,
+        instructions="Tools that reach the user's own PC. The PC decides whether to answer and may ask the user first.",
+        on_list_tools=list_tools,
+        on_call_tool=call_tool,
+    )
 
 
-async def disk_usage(path: str) -> dict:
-    return (await _ask_pc('disk_usage', {'path': path}))['result']
-
-
-async def list_dir(path: str, limit: int = 20) -> dict:
-    return (await _ask_pc('list_dir', {'path': path, 'limit': limit}))['result']
-
-
-async def read_file(path: str, max_bytes: int = 65536, from_end: bool = False) -> dict:
-    return (await _ask_pc('read_file', {'path': path, 'max_bytes': max_bytes, 'from_end': from_end}))['result']
-
-
-async def screenshot() -> Image:
-    answer = await _ask_pc('screenshot', {})
-    images = [item for item in answer.get('files', []) if item['media_type'] == 'image/png']
-    if not images:
-        raise ToolError('the PC sent no image')
-    return Image(path=images[0]['path'])
-
-
-TOOLS = {
-    'system_info': system_info,
-    'list_roots': list_roots,
-    'disk_usage': disk_usage,
-    'list_dir': list_dir,
-    'read_file': read_file,
-    'screenshot': screenshot,
-}
+async def _serve(server: Server) -> None:
+    async with stdio_server() as (read, write):
+        await server.run(read, write, server.create_initialization_options())
 
 
 def main() -> None:
-    """Registers the declared capabilities as tools and serves them over stdio."""
-    declared = [name for name in os.environ.get('FLEET_BRIDGE_CAPABILITIES', '').split(',') if name]
-    for name in declared:
-        if name not in TOOLS or name not in CAPABILITIES:
+    """Serves this conversation's PC tools over stdio."""
+    capabilities = [name for name in os.environ.get('FLEET_BRIDGE_CAPABILITIES', '').split(',') if name]
+    for name in capabilities:
+        if name not in CAPABILITIES:
             raise SystemExit(f'unknown capability {name!r}')
-        server.tool(name=name, description=CAPABILITIES[name].description)(TOOLS[name])
-    server.run()
+    tools_file = os.environ.get('FLEET_BRIDGE_PC_TOOLS')
+    pc_tools = json.loads(Path(tools_file).read_text(encoding='utf-8')) if tools_file else []
+    asyncio.run(_serve(build_server(capabilities, pc_tools)))
 
 
 if __name__ == '__main__':

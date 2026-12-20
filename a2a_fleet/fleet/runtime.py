@@ -215,7 +215,7 @@ class AgentHost:
     # --- running agents -----------------------------------------------------
 
     def invoke(self, agent_id: Any, prompt: str, params: dict[str, Any] | None) -> Iterator[str]:
-        """Sends one prompt to a cli or openai-http agent and yields the reply in chunks."""
+        """Sends one prompt to a cli, openai-http or http agent and yields the reply in chunks."""
         agent = self.catalog.get(agent_id)
         check_prompt(prompt)
         values = agent.resolve_params(params)
@@ -231,6 +231,17 @@ class AgentHost:
                 agent.render_model(running.params),
                 prompt,
                 agent.timeout_sec,
+            )
+        if agent.interface == 'http':
+            if agent.command:
+                running = self._alive(agent.id)
+                if not running:
+                    raise OperationError(f'{agent.id} is installed but not running')
+                base_url = f'http://127.0.0.1:{running.port}'
+            else:
+                base_url = agent.url
+            return adapters.invoke_http(
+                base_url, agent.request, agent.response_path, {**values, 'prompt': prompt}, agent.timeout_sec
             )
         if agent.interface != 'cli':
             raise OperationError(f'{agent.id} is a {agent.interface} agent, not a one-shot one')
@@ -268,11 +279,15 @@ class AgentHost:
         """The command line for an agent, with the host's own placeholders filled in."""
         install_dir = self._installed[agent.id]['install_dir']
         rendered = agent.render_command({**values, 'install_dir': install_dir, 'python': sys.executable})
-        # `{install_dir}/agent.exe` should come out with the platform's separators.
-        return [
-            os.path.normpath(arg) if template.startswith('{install_dir}') else arg
-            for template, arg in zip(agent.command, rendered, strict=True)
-        ]
+        argv: list[str] = []
+        for template, arg in zip(agent.command, rendered, strict=True):
+            if template == '{python}':
+                argv += python_command()
+            elif template.startswith('{install_dir}'):
+                argv.append(os.path.normpath(arg))  # `{install_dir}/agent.exe` with the platform's separators
+            else:
+                argv.append(arg)
+        return argv
 
     # --- reporting ----------------------------------------------------------
 
@@ -283,6 +298,13 @@ class AgentHost:
         if not agent.is_server_process:
             return 'ready'
         return 'running' if self._alive(agent.id) else 'stopped'
+
+
+def python_command() -> list[str]:
+    """How to start Python here: this interpreter, or, in the packaged .exe, the one inside it."""
+    if getattr(sys, 'frozen', False):
+        return [sys.executable, '--run-python']  # see fleet.launcher
+    return [sys.executable]
 
 
 def check_prompt(prompt: Any) -> None:

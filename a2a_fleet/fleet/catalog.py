@@ -36,9 +36,13 @@ INSTALL_TYPES = ('zip', 'file', 'msi', 'inno', 'nsis', 'winget', 'builtin')
 #              and the tools of its MCP servers.
 # pi:          an agent built into the gateway: the pi coding agent (any model pi supports, such
 #              as GLM-5.3) with the same tools as `claude`, its own shell and file tools turned off.
-# mcp:         an MCP server (stdio). Not an agent anyone calls: a tool source for claude and pi agents.
-INTERFACE_TYPES = ('cli', 'openai-http', 'stdio-agent', 'claude', 'pi', 'mcp')
-CLIENT_INTERFACES = ('cli', 'openai-http')
+# mcp:         an MCP server (stdio). Not an agent anyone calls: a tool source for claude and pi agents,
+#              on the server or on the PC.
+# http:        any HTTP API: a request built from a template, the answer taken from the response.
+INTERFACE_TYPES = ('cli', 'openai-http', 'stdio-agent', 'claude', 'pi', 'mcp', 'http')
+CLIENT_INTERFACES = ('cli', 'openai-http', 'stdio-agent', 'mcp', 'http')
+HTTP_METHODS = ('GET', 'POST', 'PUT')
+ENV_RE = re.compile(r'\$\{([A-Z_][A-Z0-9_]*)\}')
 ASKING_INTERFACES = ('stdio-agent', 'claude', 'pi')
 MODEL_INTERFACES = ('claude', 'pi')
 PI_THINKING = ('off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')
@@ -47,8 +51,9 @@ PARAM_TYPES = ('str', 'int', 'float', 'bool')
 DEFAULT_CLAUDE_MODEL = 'claude-opus-5-5'
 
 # Placeholders the host fills in itself. `python` is the interpreter running the
-# gateway or the local runtime; it exists so the demo agents (plain scripts) run
-# on any OS. A real Windows agent launches as `{install_dir}/agent.exe`.
+# gateway or the local runtime (in the packaged .exe, the one inside it); it exists
+# so the demo agents (plain scripts) run on any OS. A real Windows agent launches
+# as `{install_dir}/agent.exe`.
 BUILTINS = ('install_dir', 'port', 'python', 'prompt')
 
 MAX_PROMPT_CHARS_AS_ARG = 8000  # Windows caps a command line at ~32k chars.
@@ -149,6 +154,10 @@ class AgentSpec:
     client_capabilities: tuple[str, ...] = ()
     mcp_servers: tuple[str, ...] = ()
     allowed_users: tuple[str, ...] | None = None
+    # http agents: where to send the request, how to build it, where the answer is.
+    url: str = ''
+    request: dict[str, Any] = field(default_factory=dict)
+    response_path: str = ''
 
     @property
     def is_agent(self) -> bool:
@@ -158,7 +167,7 @@ class AgentSpec:
     @property
     def is_server_process(self) -> bool:
         """Whether the agent is a long-running process that must be started before use."""
-        return self.interface == 'openai-http'
+        return self.interface == 'openai-http' or (self.interface == 'http' and bool(self.command))
 
     @property
     def needs_install(self) -> bool:
@@ -168,7 +177,7 @@ class AgentSpec:
     @property
     def accepts_params(self) -> bool:
         """Whether a request may set parameters (a shared server process takes only its defaults)."""
-        return self.interface in ('cli', 'stdio-agent')
+        return self.interface in ('cli', 'stdio-agent', 'http')
 
     def allows(self, user: str) -> bool:
         """Whether `user` may call this agent."""
@@ -246,9 +255,19 @@ class Catalog:
         """The agents that run on the server, or on the client."""
         return [agent for agent in self.agents.values() if agent.runs_on == runs_on]
 
-    def mcp_servers_for(self, agent: AgentSpec, user: str) -> list[str]:
-        """The MCP servers whose tools `agent` may use while working for `user`."""
-        return [server for server in agent.mcp_servers if self.agents[server].allows(user)]
+    def mcp_servers_for(self, agent: AgentSpec, user: str, runs_on: str | None = None) -> list[str]:
+        """The MCP servers whose tools `agent` may use while working for `user` (on the server, or the PC)."""
+        return [
+            server
+            for server in agent.mcp_servers
+            if self.agents[server].allows(user) and runs_on in (None, self.agents[server].runs_on)
+        ]
+
+    def asks_pc(self, agent: AgentSpec) -> bool:
+        """Whether the agent may stop to ask the caller's PC (capabilities or MCP servers there)."""
+        return bool(agent.client_capabilities) or any(
+            self.agents[server].runs_on == 'client' for server in agent.mcp_servers
+        )
 
     def client_document(self, user: str) -> dict[str, Any]:
         """The catalog a PC's local runtime receives: the client-run agents this user may use."""
@@ -347,9 +366,12 @@ def _parse_agent(raw: Any) -> AgentSpec:
     install = raw.get('install') or {}
     install_type = install.get('type')
     _require(install_type in INSTALL_TYPES, f'{where}: install.type must be one of {INSTALL_TYPES}')
+    # Nothing to install: agents built into the gateway, and http agents that call a service already running.
+    nothing_to_install = interface in MODEL_INTERFACES or (interface == 'http' and bool(iface.get('url')))
     _require(
-        (install_type == 'builtin') == (interface in MODEL_INTERFACES),
-        f'{where}: install.type builtin goes with interface {" or ".join(MODEL_INTERFACES)}, and only with them',
+        (install_type == 'builtin') == nothing_to_install,
+        f'{where}: install.type builtin goes with interface {" or ".join(MODEL_INTERFACES)} '
+        'or an http agent with a url, and only with them',
     )
     package = raw.get('package') or {}
     package_file = package.get('file')
@@ -413,15 +435,16 @@ def _parse_agent(raw: Any) -> AgentSpec:
         _require(PI_NAME_RE.fullmatch(provider) is not None, f'{where}: a pi agent needs interface.provider')
         _require(PI_NAME_RE.fullmatch(model) is not None, f'{where}: a pi agent needs interface.model')
         _require(not thinking or thinking in PI_THINKING, f'{where}: interface.thinking must be one of {PI_THINKING}')
-    if interface not in MODEL_INTERFACES:
+    http = _parse_http(where, iface, runs_on, set(params)) if interface == 'http' else {}
+    if interface not in MODEL_INTERFACES and not (interface == 'http' and http.get('url')):
         _require(
             isinstance(command, list) and command and all(isinstance(a, str) for a in command),
             f'{where}: interface.command must be a non-empty list of strings (argv, not a shell line)',
         )
     allowed = set(params) | {'install_dir', 'python'}
-    if interface == 'openai-http':
+    if interface == 'openai-http' or (interface == 'http' and command):
         allowed.add('port')
-        _require(any('{port}' in arg for arg in command), f'{where}: an openai-http command must take {{port}}')
+        _require(any('{port}' in arg for arg in command), f'{where}: a server command must take {{port}}')
     elif interface == 'cli':
         _require(prompt_via in ('stdin', 'arg'), f'{where}: prompt_via must be stdin or arg')
         if prompt_via == 'arg':
@@ -474,7 +497,65 @@ def _parse_agent(raw: Any) -> AgentSpec:
         client_capabilities=tuple(capabilities),
         mcp_servers=tuple(mcp_servers),
         allowed_users=tuple(users) if users is not None else None,
+        url=http.get('url', ''),
+        request=http.get('request', {}),
+        response_path=http.get('response_path', ''),
     )
+
+
+def _template_names(value: Any) -> set[str]:
+    """Placeholders used anywhere in a JSON-like template."""
+    if isinstance(value, str):
+        return set(PLACEHOLDER_RE.findall(value))
+    if isinstance(value, dict):
+        return set().union(*(_template_names(item) for item in value.values())) if value else set()
+    if isinstance(value, list):
+        return set().union(*(_template_names(item) for item in value)) if value else set()
+    return set()
+
+
+def _parse_http(where: str, iface: dict[str, Any], runs_on: str, params: set[str]) -> dict[str, Any]:
+    """Checks an http agent's request template; returns url, request and response_path."""
+    url = str(iface.get('url', ''))
+    command = iface.get('command') or []
+    _require(bool(url) != bool(command), f'{where}: an http agent needs exactly one of interface.url or interface.command')
+    if url:
+        _require(re.fullmatch(r'https?://[A-Za-z0-9.\-\[\]:]+', url) is not None,
+                 f'{where}: interface.url must be scheme://host[:port] with no path')  # fmt: skip
+        if runs_on == 'client':
+            host = re.sub(r'^https?://', '', url).split(':')[0].strip('[]')
+            _require(host in ('127.0.0.1', 'localhost', '::1'),
+                     f'{where}: an http agent on the PC may only call a program on the PC itself')  # fmt: skip
+    raw = iface.get('request') or {}
+    _require(isinstance(raw, dict), f'{where}: interface.request must be a mapping')
+    method = str(raw.get('method', 'POST')).upper()
+    _require(method in HTTP_METHODS, f'{where}: request.method must be one of {HTTP_METHODS}')
+    path = str(raw.get('path', '/'))
+    _require(path.startswith('/') and not PLACEHOLDER_RE.search(path) and '..' not in path,
+             f'{where}: request.path must be a fixed path starting with /')  # fmt: skip
+    headers = raw.get('headers') or {}
+    _require(isinstance(headers, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in headers.items()),
+             f'{where}: request.headers must map names to strings')  # fmt: skip
+    for value in headers.values():
+        _require(not PLACEHOLDER_RE.search(value), f'{where}: request.headers take no {{placeholders}}; use ${{ENV}}')
+    query = raw.get('query') or {}
+    _require(isinstance(query, dict), f'{where}: request.query must be a mapping')
+    body = raw.get('body')
+    _require(method != 'GET' or body is None, f'{where}: a GET request has no body; use request.query')
+    names = _template_names(query) | _template_names(body)
+    unknown = names - params - {'prompt'}
+    if unknown:
+        raise CatalogError(f'{where}: unknown placeholder {{{min(unknown)}}} in the request template')
+    _require('prompt' in names, f'{where}: the request template must use {{prompt}} somewhere')
+    response = iface.get('response') or {}
+    response_path = str(response.get('path', ''))
+    _require(re.fullmatch(r'([A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*)?', response_path) is not None,
+             f'{where}: response.path must look like result.answer or choices.0.text')  # fmt: skip
+    return {
+        'url': url,
+        'request': {'method': method, 'path': path, 'headers': headers, 'query': query, 'body': body},
+        'response_path': response_path,
+    }
 
 
 def parse_catalog(raw: Any) -> Catalog:

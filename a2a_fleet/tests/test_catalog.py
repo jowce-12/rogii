@@ -72,6 +72,39 @@ CLAUDE = {
     'mcp_servers': ['kb'],
 }
 
+# An agent with its own HTTP API somewhere else: nothing to install, the catalog says how to call it.
+HTTP = {
+    'id': 'kb-api',
+    'version': '1.0',
+    'runs_on': 'server',
+    'install': {'type': 'builtin'},
+    'interface': {
+        'type': 'http',
+        'url': 'https://kb.example.internal:8443',
+        'request': {
+            'method': 'POST',
+            'path': '/v1/answer',
+            'headers': {'Authorization': 'Bearer ${KB_API_TOKEN}'},
+            'body': {'input': {'text': '{prompt}', 'top_k': '{top_k}'}, 'mode': 'short'},
+        },
+        'response': {'path': 'output.0.text'},
+    },
+    'params': {'top_k': {'type': 'int', 'default': 3, 'min': 1, 'max': 10}},
+}
+# A packaged program with an HTTP API, started on the PC on a free port.
+HTTP_PC = {
+    'id': 'local-api',
+    'version': '1.0',
+    'runs_on': 'client',
+    'package': {'file': 'local-api.zip', 'sha256': 'e' * 64},
+    'install': {'type': 'zip'},
+    'interface': {
+        'type': 'http',
+        'command': ['{install_dir}/api.exe', '--port', '{port}'],
+        'request': {'method': 'GET', 'path': '/ask', 'query': {'q': '{prompt}'}},
+    },
+}
+
 
 def catalog(*agents, **overrides):
     raw = {'repo_base': 'https://repo.example.internal/agents/', 'agents': [copy.deepcopy(a) for a in agents]}
@@ -104,6 +137,17 @@ def test_valid_catalog_renders_one_argument_per_template_item():
     assert cli.resolve_params({'level': 2.0}) == {'level': 2}  # numbers arrive as doubles over A2A
 
 
+def test_http_agents_are_described_by_a_request_template():
+    parsed = parse_catalog(catalog(HTTP, HTTP_PC))
+    api = parsed.get('kb-api')
+    assert api.url == 'https://kb.example.internal:8443' and not api.needs_install and not api.is_server_process
+    assert api.request['body'] == {'input': {'text': '{prompt}', 'top_k': '{top_k}'}, 'mode': 'short'}
+    assert api.response_path == 'output.0.text' and api.accepts_params
+    local = parsed.get('local-api')
+    assert local.is_server_process and local.needs_install and local.request['method'] == 'GET'
+    assert local.response_path == ''  # the whole response body is the answer
+
+
 def test_client_document_holds_only_client_agents_the_user_may_use():
     parsed = parse_catalog(catalog(SERVER, CLI, ASKER))
     assert [a['id'] for a in parsed.client_document('alice')['agents']] == ['cli-agent']
@@ -123,7 +167,8 @@ def test_client_document_holds_only_client_agents_the_user_may_use():
         (changed(SERVER, runs_on='cloud'), 'runs_on'),
         (changed(SERVER, params__model={'type': 'str', 'default': 'small'}), '`pattern` or `choices`'),
         (changed(SERVER, params__port={'type': 'int', 'default': 1}), 'reserved'),
-        (changed(ASKER, runs_on='client'), 'runs on the client must be'),
+        (changed(ASKER, runs_on='client'), 'only server agents of type'),  # a PC-run agent reads the PC itself
+        (changed(CLAUDE, runs_on='client'), 'runs on the client must be'),
         (changed(CLI, client_capabilities=['read_file']), 'only server agents'),
         (changed(ASKER, client_capabilities=['format_disk']), 'unknown client capability'),
         (changed(CLAUDE, install__type='zip'), 'builtin goes with interface claude'),
@@ -131,7 +176,6 @@ def test_client_document_holds_only_client_agents_the_user_may_use():
         (changed(CLAUDE, interface__command=['x']), 'has no command'),
         (changed(CLI, allowed_users=['alice; drop']), 'allowed_users'),
         (changed(SERVER, id='Bad Id'), 'invalid agent id'),
-        (changed(MCP, runs_on='client'), 'runs on the client must be'),
         (changed(MCP, interface__command=['{install_dir}/kb.exe', '{port}']), 'unknown placeholder'),
         (changed(ASKER, mcp_servers=['kb']), 'only claude and pi agents can use mcp_servers'),
         (changed(PI, interface__provider=''), 'needs interface.provider'),
@@ -139,6 +183,22 @@ def test_client_document_holds_only_client_agents_the_user_may_use():
         (changed(PI, interface__thinking='extreme'), 'interface.thinking must be one of'),
         (changed(PI, interface__command=['pi']), 'has no command'),
         (changed(PI, install__type='zip'), 'builtin goes with interface'),
+        (changed(HTTP, interface__url='https://kb.example.internal/v1'), 'no path'),
+        (changed(HTTP, interface__url='ftp://kb.example.internal'), 'no path'),
+        (changed(HTTP, interface__command=['{install_dir}/a.exe', '{port}']), 'exactly one of'),
+        (changed(HTTP_PC, interface__command=[]), 'exactly one of'),
+        (changed(HTTP_PC, interface__command=[], interface__url='http://10.0.0.5:80', install={'type': 'builtin'},
+                 package=None), 'only call a program on the PC itself'),  # fmt: skip
+        (changed(HTTP, interface__request__method='DELETE'), 'request.method'),
+        (changed(HTTP, interface__request__path='/v1/{top_k}'), 'fixed path'),
+        (changed(HTTP, interface__request__path='/v1/../admin'), 'fixed path'),
+        (changed(HTTP, interface__request__headers={'X-User': '{prompt}'}), 'take no {placeholders}'),
+        (changed(HTTP, interface__request__method='GET'), 'GET request has no body'),
+        (changed(HTTP, interface__request__body={'text': '{prompt}', 'user': '{who}'}), 'unknown placeholder {who}'),
+        (changed(HTTP, interface__request__body={'text': 'fixed'}), 'must use {prompt}'),
+        (changed(HTTP, interface__response={'path': 'output..text'}), 'response.path'),
+        (changed(HTTP_PC, interface__command=['{install_dir}/api.exe']), 'must take {port}'),
+        (changed(HTTP_PC, install={'type': 'builtin'}), 'builtin goes with interface'),
     ],
 )
 def test_malformed_catalog_is_rejected(agent, message):

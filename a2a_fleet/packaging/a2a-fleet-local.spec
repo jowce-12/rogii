@@ -19,14 +19,19 @@ hidden = collect_submodules('uvicorn') + collect_submodules(
     # Optional parts this runtime never uses, with dependencies that are not installed.
     filter=lambda name: not any(part in name for part in ('grpc', 'database', 'sql', 'otel', 'migrations', 'a2a_db_cli', 'cluster')),
 )
+# MCP: the client side for MCP servers on the PC, and the server side for Python MCP
+# servers run on the bundled interpreter (--run-python), such as the demo's pc-notes.
+hidden += collect_submodules('mcp', filter=lambda name: not name.startswith('mcp.cli'))
+# What the demo's Python agents import that the runtime itself does not.
+hidden += ['getpass', 'http.server', 'platform']
 
 a = Analysis(
     [str(ROOT / 'fleet' / 'launcher.py')],
     pathex=[str(ROOT)],
     datas=[(str(ROOT / 'fleet' / 'ui'), 'fleet/ui')],
     hiddenimports=hidden,
-    # Only the gateway needs these.
-    excludes=['mcp', 'anthropic', 'tkinter', 'pytest'],
+    # Only the gateway needs the Claude client.
+    excludes=['anthropic', 'tkinter', 'pytest'],
     noarchive=False,
 )
 pyz = PYZ(a.pure)

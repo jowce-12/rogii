@@ -118,3 +118,62 @@ agents:
       type: claude
       model: claude-opus-5-5
     client_capabilities: [system_info, list_roots, disk_usage, list_dir, read_file, screenshot]
+
+  # Runs on the PC and asks the person at the PC a question while it works.
+  - id: report-builder
+    version: 1.0.0
+    description: Writes a short status report on the PC, asking you for the period it covers.
+    runs_on: client
+    package: {file: report-builder-1.0.0.zip}
+    install: {type: zip}
+    interface:
+      type: stdio-agent
+      command: ["{python}", "{install_dir}/report_builder.py"]
+      timeout_sec: 60
+
+  # An MCP server that runs on the PC (a local app's MCP server, say). Nobody
+  # calls it directly: server-side agents list it in `mcp_servers`, and every
+  # tool call goes through the PC's rule for it (`mcp_servers` in local.yaml,
+  # ask by default). It is installed only after the person at the PC agrees.
+  - id: pc-notes
+    version: 1.0.0
+    description: Notes kept on your own PC, as an MCP server.
+    runs_on: client
+    package: {file: pc-notes-1.0.0.zip}
+    install: {type: zip}
+    interface:
+      type: mcp
+      command: ["{python}", "{install_dir}/pc_notes.py", "--data", "{install_dir}/../data"]
+      timeout_sec: 30
+
+  # Claude on the gateway, with the tools of the pc-notes server on the caller's PC.
+  - id: notes-assistant
+    version: 1.0.0
+    description: Keeps and finds notes on your PC for you.
+    runs_on: server
+    install: {type: builtin}
+    interface:
+      type: claude
+      model: claude-opus-5-5
+    mcp_servers: [pc-notes]
+
+  # An agent that already has an HTTP API. The catalog says how to call it, so
+  # no adapter code is needed: the body template is filled with the prompt and
+  # the request's parameters, and the answer is taken from `result.answer`.
+  - id: faq-http
+    version: 1.0.0
+    description: IT FAQ service with its own HTTP API.
+    runs_on: server
+    package: {file: faq-http-1.0.0.zip}
+    install: {type: zip}
+    interface:
+      type: http
+      command: ["{python}", "{install_dir}/faq_service.py", "--port", "{port}"]
+      request:
+        method: POST
+        path: /ask
+        body: {question: "{prompt}", lang: "{lang}"}
+      response: {path: result.answer}
+      timeout_sec: 30
+    params:
+      lang: {type: str, choices: [en, ko], default: en}

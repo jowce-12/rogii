@@ -262,3 +262,29 @@ def test_the_mcp_proxy_opens_only_what_a_conversation_was_granted(world, glm):
     assert post(conversation_grant).status_code == 200
     settled(world)
     assert post(conversation_grant).status_code == 401  # closing the conversation revoked its token
+
+
+@needs_pi
+@pytest.mark.parametrize('approve_call', [True, False])
+def test_glm_through_pi_uses_an_mcp_server_on_the_pc(world, glm, approve_call):
+    fake = glm(
+        tools(('mcp__fleet_pc__pc_notes__add_note', {'text': 'Buy milk'})),
+        text('Saved.'),
+    )
+
+    outcome, questions = ask(world, 'notes-assistant-glm', 'Remember to buy milk', [True, approve_call])
+
+    assert outcome.ok, outcome
+    assert outcome.output == 'Saved.'
+    first, second = fake.requests
+    names = {tool['function']['name'] for tool in first['tools']}
+    assert [(q['kind'], q['agent']) for q in questions] == [('install', 'pc-notes'), ('mcp_call', 'notes-assistant-glm')]
+    # pi writes '-' in server and tool names as '_'.
+    assert names == {'mcp__fleet_pc__pc_notes__add_note', 'mcp__fleet_pc__pc_notes__list_notes'}
+    [result] = tool_messages(second).values()
+    notes_file = world.work / 'pc' / 'agents' / 'pc-notes' / 'data' / 'notes.json'
+    if approve_call:
+        assert '"number":1' in result and 'Buy milk' in notes_file.read_text(encoding='utf-8')
+    else:
+        assert 'declined by the user' in result and not notes_file.exists()
+    settled(world)

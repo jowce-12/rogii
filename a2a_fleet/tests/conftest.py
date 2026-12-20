@@ -46,6 +46,45 @@ NOTES = {
 }
 
 
+# The demo's question-asking stdio agent, run on the server instead of the PC.
+ASKER = {
+    'id': 'asker',
+    'version': '1.0.0',
+    'description': 'Server-run stdio agent that asks the person a question.',
+    'runs_on': 'server',
+    'package': {'file': 'asker-1.0.0.zip'},
+    'install': {'type': 'zip'},
+    'interface': {'type': 'stdio-agent', 'command': ['{python}', '{install_dir}/report_builder.py'], 'timeout_sec': 30},
+}
+# The demo's HTTP FAQ service, run on the PC instead of the server.
+FAQ_PC = {
+    'id': 'faq-pc',
+    'version': '1.0.0',
+    'description': 'The FAQ service, run on the PC.',
+    'runs_on': 'client',
+    'package': {'file': 'faq-pc-1.0.0.zip'},
+    'install': {'type': 'zip'},
+    'interface': {
+        'type': 'http',
+        'command': ['{python}', '{install_dir}/faq_service.py', '--port', '{port}'],
+        'request': {'method': 'POST', 'path': '/ask', 'body': {'question': '{prompt}'}},
+        'response': {'path': 'result'},
+        'timeout_sec': 30,
+    },
+}
+# notes-assistant answered by GLM through pi: the PC's MCP tools reach pi through its bridge.
+NOTES_GLM = {
+    'id': 'notes-assistant-glm',
+    'version': '1.0.0',
+    'runs_on': 'server',
+    'install': {'type': 'builtin'},
+    'interface': {'type': 'pi', 'provider': 'zai', 'model': 'glm-5.3', 'timeout_sec': 120},
+    'mcp_servers': ['pc-notes'],
+}
+# Where test-only packages come from.
+SOURCES = {'probe': TESTS / 'agents' / 'probe', 'asker': DEMO / 'agents' / 'report-builder', 'faq-pc': DEMO / 'agents' / 'faq-http'}
+
+
 def free_port() -> int:
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0))
@@ -76,10 +115,10 @@ def published(tmp_path):
     repo = tmp_path / 'repo'
     repo.mkdir()
     source = yaml.safe_load((DEMO / 'catalog.src.yaml').read_text(encoding='utf-8'))
-    agents = [*source['agents'], copy.deepcopy(PROBE), copy.deepcopy(NOTES)]
+    agents = [*source['agents'], *(copy.deepcopy(extra) for extra in (PROBE, NOTES, ASKER, FAQ_PC, NOTES_GLM))]
     for agent in agents:
         if 'package' in agent:
-            folder = TESTS / 'agents' / agent['id'] if agent['id'] == 'probe' else DEMO / 'agents' / agent['id']
+            folder = SOURCES.get(agent['id'], DEMO / 'agents' / agent['id'])
             agent['package']['sha256'] = build_zip(folder, repo / agent['package']['file'])
     path = tmp_path / 'catalog.yaml'
     path.write_text(yaml.safe_dump({'repo_base': repo.as_uri() + '/', 'agents': agents}), encoding='utf-8')

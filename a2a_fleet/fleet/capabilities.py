@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from fleet.protocol import CAPABILITIES, POLICIES
+from fleet.protocol import CAPABILITIES, DEFAULT_MCP_POLICY, POLICIES
 
 
 MAX_READ_BYTES = 1024 * 1024
@@ -47,14 +47,16 @@ class LocalFile:
 
 @dataclass(frozen=True)
 class LocalPolicy:
-    """Per-capability rules and the folders agents may look into."""
+    """Per-capability rules, the folders agents may look into, and per-MCP-server rules."""
 
     rules: dict[str, str] = field(default_factory=dict)
     roots: tuple[Path, ...] = ()
+    # Tool calls to MCP servers on this PC, by server id; unlisted servers get DEFAULT_MCP_POLICY.
+    mcp_rules: dict[str, str] = field(default_factory=dict)
 
     @classmethod
     def from_config(cls, raw: dict[str, Any] | None) -> LocalPolicy:
-        """Builds a policy from the `capabilities` and `allowed_paths` of a local config."""
+        """Builds a policy from the `capabilities`, `allowed_paths` and `mcp_servers` of a local config."""
         raw = raw or {}
         rules = {name: spec.default_policy for name, spec in CAPABILITIES.items()}
         for name, rule in (raw.get('capabilities') or {}).items():
@@ -71,11 +73,22 @@ class LocalPolicy:
             if not path.is_dir():
                 raise ValueError(f'allowed path {entry!r} is not an existing folder')
             roots.append(path.resolve())
-        return cls(rules=rules, roots=tuple(roots))
+        mcp_rules = {}
+        for server, rule in (raw.get('mcp_servers') or {}).items():
+            if not isinstance(server, str) or not server:
+                raise ValueError('mcp_servers in local config: keys must be MCP server ids')
+            if rule not in POLICIES:
+                raise ValueError(f'MCP server {server!r}: policy must be one of {POLICIES}')
+            mcp_rules[server] = rule
+        return cls(rules=rules, roots=tuple(roots), mcp_rules=mcp_rules)
 
     def decision(self, capability: str) -> str:
         """allow, ask or deny. Anything this PC does not know is denied."""
         return self.rules.get(capability, 'deny') if capability in CAPABILITIES else 'deny'
+
+    def mcp_decision(self, server: str) -> str:
+        """allow, ask or deny for a tool call to an MCP server on this PC."""
+        return self.mcp_rules.get(server, DEFAULT_MCP_POLICY)
 
     def check_path(self, raw: Any) -> Path:
         """Resolves a requested path and refuses it unless it lies inside an allowed folder."""

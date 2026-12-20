@@ -8,10 +8,15 @@ on this PC:
   to ask for information from this PC, the runtime answers it here, by this
   PC's own policy: unknown or undeclared capabilities and paths outside the
   shared folders are refused, `ask` capabilities wait for the person at the PC.
+* MCP servers on this PC, used as tools by server-run agents: the agent asks for
+  a server's tools (`mcp_tools`, which installs the server only after the person
+  agrees) and then calls them (`mcp_call`), each call under this PC's rule for
+  that server (allow, ask or deny; ask unless local.yaml says otherwise).
 * client-run agents: installed on this PC from the gateway's catalog after the
-  person at the PC agrees, then run here.
+  person at the PC agrees, then run here. A stdio agent may put questions to
+  the person while it works.
 
-Every capability answer and every install decision goes to an audit log on the PC.
+Every capability answer, MCP call and install decision goes to an audit log on the PC.
 """
 
 from __future__ import annotations
@@ -23,6 +28,7 @@ import hmac
 import json
 import logging
 import secrets
+import shutil
 import threading
 import time
 import uuid
@@ -64,16 +70,21 @@ from starlette.routing import Mount, Route
 from starlette.types import ASGIApp, Scope
 
 from fleet.a2a_app import AgentDispatcher, BearerAuth, Unavailable, agent_app, load_or_create_token, read_token, set_endpoint
-from fleet.adapters import AdapterError
+from fleet.adapters import AdapterError, AsyncStdioSession
+from fleet.attachments import AttachmentError, has_files, save_files
 from fleet.capabilities import CapabilityDenied, CapabilityError, LocalPolicy, run_capability
 from fleet.catalog import AgentSpec, CatalogError, parse_catalog
-from fleet.installer import InstallError
+from fleet.installer import InstallError, Progress
+from fleet.mcp_adapter import McpPool, McpUnavailable
 from fleet.protocol import (
     CAPABILITY_REQUEST,
     CAPABILITY_RESULT,
     CONSENT_ANSWER,
     CONSENT_REQUEST,
     EXTENSION_URI,
+    MCP_CALL,
+    MCP_REQUESTS,
+    MCP_TOOLS,
     PARAMS,
     data_part,
     find_data,
@@ -114,6 +125,7 @@ def load_config(path: Path) -> LocalConfig:
     policy_raw = {
         'capabilities': raw.get('capabilities') or {},
         'allowed_paths': [str(here(entry)) for entry in raw.get('allowed_paths') or []],
+        'mcp_servers': raw.get('mcp_servers') or {},
     }
     return LocalConfig(
         gateway=str(raw['gateway']).rstrip('/'),
@@ -178,16 +190,48 @@ class GatewayLink:
 
 
 @dataclass
+class LocalRun:
+    """A stdio agent running on this PC, kept while it waits for the person's answer."""
+
+    session: AsyncStdioSession
+    work_dir: Path
+    artifact_id: str = field(default_factory=lambda: secrets.token_hex(8))
+    chunks_sent: int = 0
+    question_id: str = ''
+
+
+@dataclass
 class Pending:
     """A local task waiting on the person at the PC."""
 
-    kind: str  # consent | question | install
+    kind: str  # consent | question | install | local-question
     agent_id: str
     remote_task_id: str = ''
     remote_context_id: str = ''
     request: dict[str, Any] | None = None
     message: Message | None = None
+    run: LocalRun | None = None
     created: float = field(default_factory=time.monotonic)
+
+
+async def end_local_run(run: LocalRun) -> None:
+    """Stops a PC-run stdio agent and removes its work folder."""
+    try:
+        await run.session.close()
+    finally:
+        shutil.rmtree(run.work_dir, ignore_errors=True)
+
+
+def thread_progress(updater: TaskUpdater, loop: asyncio.AbstractEventLoop, cancel: threading.Event) -> Progress:
+    """A progress callback for work done in a thread: each line becomes a status update."""
+
+    def progress(text: str) -> None:
+        if not cancel.is_set():
+            asyncio.run_coroutine_threadsafe(
+                updater.update_status(TaskState.TASK_STATE_WORKING, message=_say(updater, text)), loop
+            ).result(timeout=30)
+
+    return progress
 
 
 def _approved(message: Message) -> bool:
@@ -210,6 +254,7 @@ class LocalRuntime:
         self.link = link or GatewayLink(config.gateway, config.gateway_token, config.gateway_ca)
         self.audit = AuditLog(self.root / 'audit.jsonl')
         self.host: AgentHost | None = None
+        self.mcp: McpPool | None = None  # MCP servers on this PC, shared by every agent that uses them
         self.token = load_or_create_token(self.root / 'local-token.txt')
         self.base_url = f'http://127.0.0.1:{config.port}'
         self.pending: dict[str, Pending] = {}
@@ -220,7 +265,9 @@ class LocalRuntime:
         self._cards: dict[str, bytes] = {}
         self._listing: list[dict[str, Any]] = []
         self._declared: dict[str, tuple[str, ...]] = {}
+        self._declared_mcp: dict[str, tuple[str, ...]] = {}
         self._refresh_lock = asyncio.Lock()
+        self._closing: set[asyncio.Task[None]] = set()
         self._refreshed_at = 0.0
         # Set by the launcher so the browser screens can stop the runtime it started.
         self.shutdown_hook: Callable[[], None] | None = None
@@ -240,6 +287,7 @@ class LocalRuntime:
             catalog = parse_catalog(await self.link.get_json('/client-catalog'))
             if self.host is None:
                 self.host = AgentHost(catalog, self.root)
+                self.mcp = McpPool(self.host)
             else:
                 self.host.catalog = catalog
             apps: dict[str, ASGIApp] = {}
@@ -251,6 +299,12 @@ class LocalRuntime:
                     remote = await self.link.card(agent_id)
                     self.link.remember(agent_id, remote)
                     self._declared[agent_id] = tuple(entry.get('client_capabilities') or ())
+                    # Only servers the gateway lets this user have, as the client catalog shows.
+                    self._declared_mcp[agent_id] = tuple(
+                        server
+                        for server in entry.get('mcp_servers') or ()
+                        if server in catalog.agents and catalog.agents[server].interface == 'mcp'
+                    )
                     card = AgentCard()
                     card.CopyFrom(remote)
                     # This runtime answers capability requests itself, so its callers need no extension.
@@ -320,6 +374,8 @@ class LocalRuntime:
             item = dict(entry)
             if entry['runs_on'] == 'client' and self.host is not None:
                 item['state'] = self.host.state(self.host.catalog.get(entry['id']))
+            elif self._declared_mcp.get(entry['id']):
+                item['pc_mcp_servers'] = list(self._declared_mcp[entry['id']])
             agents.append(item)
         return agents
 
@@ -337,6 +393,8 @@ class LocalRuntime:
     def vet(self, agent_id: str, request: dict[str, Any]) -> tuple[str, str | None]:
         """allow, ask or deny (with the reason) for a capability request, before anyone is asked."""
         name = request.get('capability')
+        if name in MCP_REQUESTS:
+            return self._vet_mcp(agent_id, str(name), request.get('args'))
         if not isinstance(name, str) or name not in self._declared.get(agent_id, ()):
             return 'deny', f'{name!r} is not declared for {agent_id}'
         decision = self.policy.decision(name)
@@ -350,11 +408,62 @@ class LocalRuntime:
                 return 'deny', str(exc)
         return decision, None
 
-    async def answer(self, agent_id: str, request: dict[str, Any], decision: str, reason: str | None) -> list[Part]:
+    def _vet_mcp(self, agent_id: str, name: str, args: Any) -> tuple[str, str | None]:
+        if not isinstance(args, dict):
+            return 'deny', 'arguments must be an object'
+        server = args.get('server')
+        if not isinstance(server, str) or server not in self._declared_mcp.get(agent_id, ()):
+            return 'deny', f'MCP server {server!r} on this PC is not declared for {agent_id}'
+        if self.policy.mcp_decision(server) == 'deny':
+            return 'deny', f'{server} is turned off on this PC'
+        assert self.host is not None
+        installed = self.host.is_installed(self.host.catalog.get(server))
+        if name == MCP_TOOLS:
+            # Listing tools is harmless once the server is here; getting it here needs a yes.
+            return ('allow' if installed else 'ask'), None
+        if not installed:
+            return 'deny', f'{server} is not installed on this PC'
+        if not isinstance(args.get('tool'), str) or not isinstance(args.get('arguments', {}), dict):
+            return 'deny', 'an MCP call needs a tool name and an arguments object'
+        return self.policy.mcp_decision(server), None
+
+    def consent(self, agent_id: str, request: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+        """The question to put to the person for a request vetted as `ask`, and its consent card."""
+        name = request.get('capability')
+        args = request.get('args') if isinstance(request.get('args'), dict) else {}
+        if name == MCP_TOOLS:
+            assert self.host is not None
+            server = self.host.catalog.get(args.get('server'))
+            question = f'{agent_id} uses {server.id} {server.version} on this PC, which needs your approval to install.'
+            return question, {
+                'kind': 'install',
+                'agent': server.id,
+                'version': server.version,
+                'description': server.description,
+                'used_by': agent_id,
+                'request_id': request.get('request_id'),
+            }
+        if name == MCP_CALL:
+            arguments = json.dumps(args.get('arguments') or {}, ensure_ascii=False)
+            question = f'{agent_id} wants to run {args.get("server")}: {args.get("tool")} on this PC with {arguments}'
+            return question, {'kind': 'mcp_call', 'agent': agent_id, **request}
+        question = f'{agent_id} wants {name} on this PC: {json.dumps(args, ensure_ascii=False)}'
+        return question, {'kind': 'capability', 'agent': agent_id, **request}
+
+    async def answer(
+        self,
+        agent_id: str,
+        request: dict[str, Any],
+        decision: str,
+        reason: str | None,
+        progress: Progress | None = None,
+    ) -> list[Part]:
         """Carries out (or refuses) a capability request and returns the reply parts for the gateway."""
         request_id = request.get('request_id')
         name = str(request.get('capability'))
         args = request.get('args') if isinstance(request.get('args'), dict) else {}
+        if name in MCP_REQUESTS:
+            return await self._answer_mcp(agent_id, name, args, request_id, decision, reason, progress)
         record = {'agent': agent_id, 'capability': name, 'args': args, 'decision': decision}
         if decision not in ('allow', 'approved'):
             error = reason or 'declined by the user'
@@ -375,12 +484,68 @@ class LocalRuntime:
             *(new_raw_part(item.data, media_type=item.media_type, filename=item.name) for item in files),
         ]
 
+    async def _answer_mcp(
+        self,
+        agent_id: str,
+        name: str,
+        args: dict[str, Any],
+        request_id: Any,
+        decision: str,
+        reason: str | None,
+        progress: Progress | None,
+    ) -> list[Part]:
+        server = str(args.get('server'))
+        record: dict[str, Any] = {'agent': agent_id, 'mcp_server': server, 'request': name, 'decision': decision}
+        if name == MCP_CALL:
+            record.update(tool=args.get('tool'), arguments=args.get('arguments') or {})
+
+        def refuse(error: str) -> list[Part]:
+            self.audit.write(**record, ok=False, error=error)
+            return [data_part({'request_id': request_id, 'ok': False, 'error': error}, CAPABILITY_RESULT)]
+
+        if decision not in ('allow', 'approved'):
+            return refuse(reason or 'declined by the user')
+        assert self.host is not None and self.mcp is not None
+        host, pool = self.host, self.mcp
+        spec = host.catalog.get(server)
+        if not host.is_installed(spec):
+            # Only an mcp_tools request the person approved may install; a call never does.
+            if name != MCP_TOOLS or decision != 'approved':
+                return refuse(f'{server} is not installed on this PC')
+            try:
+                await asyncio.to_thread(host.install, server, progress or (lambda _text: None), threading.Event())
+            except (InstallError, OperationError) as exc:
+                return refuse(str(exc))
+            record['install'] = spec.version
+        try:
+            if name == MCP_TOOLS:
+                tools, instructions = await pool.describe(server)
+                result: dict[str, Any] = {'tools': tools, 'instructions': instructions}
+            else:
+                outcome = await pool.call_raw(server, str(args.get('tool')), dict(args.get('arguments') or {}))
+                if isinstance(outcome, str):
+                    return refuse(outcome)
+                result = {'result': outcome.model_dump(mode='json', by_alias=True, exclude_none=True)}
+        except (McpUnavailable, InstallError, OperationError) as exc:
+            return refuse(str(exc))
+        sent = len(json.dumps(result))
+        self.audit.write(**record, ok=True, bytes_sent=sent)
+        return [data_part({'request_id': request_id, 'ok': True, 'result': result}, CAPABILITY_RESULT)]
+
     def take_pending(self, task_id: str) -> Pending | None:
         """Takes a waiting local task back, dropping ones nobody answered for an hour."""
         now = time.monotonic()
         for stale in [key for key, item in self.pending.items() if now - item.created > PENDING_MAX_AGE]:
-            self.pending.pop(stale, None)
+            self.drop_pending(stale)
         return self.pending.pop(task_id, None)
+
+    def drop_pending(self, task_id: str) -> None:
+        """Forgets a waiting local task, stopping the agent run it kept."""
+        item = self.pending.pop(task_id, None)
+        if item is not None and item.run is not None:
+            task = asyncio.get_running_loop().create_task(end_local_run(item.run))
+            self._closing.add(task)
+            task.add_done_callback(self._closing.discard)
 
     # --- app ------------------------------------------------------------------
 
@@ -396,6 +561,12 @@ class LocalRuntime:
             try:
                 yield
             finally:
+                for task_id in list(self.pending):
+                    self.drop_pending(task_id)
+                if self._closing:
+                    await asyncio.gather(*self._closing, return_exceptions=True)
+                if self.mcp is not None:
+                    await self.mcp.close()
                 if self.host is not None:
                     await asyncio.to_thread(self.host.stop_all)
                 await self.link.close()
@@ -444,11 +615,13 @@ class RelayExecutor(AgentExecutor):
         elif pending.kind == 'consent':
             assert pending.request is not None
             approved = _approved(context.message)
+            await updater.start_work()
+            progress = thread_progress(updater, asyncio.get_running_loop(), threading.Event())
             outgoing = Message(
                 role=Role.ROLE_USER,
                 message_id=str(uuid.uuid4()),
                 parts=await runtime.answer(
-                    self._agent_id, pending.request, 'approved' if approved else 'refused', None
+                    self._agent_id, pending.request, 'approved' if approved else 'refused', None, progress
                 ),
                 task_id=pending.remote_task_id,
                 context_id=pending.remote_context_id,
@@ -461,7 +634,8 @@ class RelayExecutor(AgentExecutor):
                 task_id=pending.remote_task_id,
                 context_id=pending.remote_context_id,
             )
-        await updater.start_work()
+        if pending is None or pending.kind != 'consent':
+            await updater.start_work()  # an answered consent started work before carrying it out
         try:
             await self._relay(outgoing, context, updater)
         except (A2AError, httpx.HTTPError) as exc:
@@ -474,7 +648,7 @@ class RelayExecutor(AgentExecutor):
         """Cancels the local task and the gateway task behind it."""
         assert context.task_id and context.context_id
         runtime = self._runtime
-        runtime.pending.pop(context.task_id, None)
+        runtime.drop_pending(context.task_id)
         remote = runtime.remote_tasks.pop(context.task_id, None)
         if remote is not None:
             with contextlib.suppress(A2AError, httpx.HTTPError):
@@ -540,9 +714,7 @@ class RelayExecutor(AgentExecutor):
                     runtime.pending[context.task_id] = Pending(
                         'consent', self._agent_id, remote_task, remote_context, request=request
                     )
-                    args = json.dumps(request.get('args') or {}, ensure_ascii=False)
-                    question = f'{self._agent_id} wants {request["capability"]} on this PC: {args}'
-                    consent = {'kind': 'capability', 'agent': self._agent_id, **request}
+                    question, consent = runtime.consent(self._agent_id, request)
                     await updater.requires_input(
                         updater.new_agent_message([new_text_part(question), data_part(consent, CONSENT_REQUEST)])
                     )
@@ -570,14 +742,19 @@ class RelayExecutor(AgentExecutor):
 
 
 class ClientAgentExecutor(AgentExecutor):
-    """A catalog agent that runs on this PC, installed only once the person at the PC agrees."""
+    """A catalog agent that runs on this PC, installed only once the person at the PC agrees.
+
+    One-shot agents (cli, openai-http, http) answer in one go. A stdio agent runs
+    as a session that may stop to ask the person something: the task waits in
+    input-required, keeping the process, until the answer comes.
+    """
 
     def __init__(self, agent_id: str, runtime: LocalRuntime) -> None:
         self._agent_id = agent_id
         self._runtime = runtime
 
     async def execute(self, context: RequestContext, event_queue: EventQueue) -> None:
-        """A new request, or the person's answer to the install question."""
+        """A new request, the person's answer to the install question, or to the agent's question."""
         assert context.message is not None and context.task_id and context.context_id
         updater = TaskUpdater(event_queue, context.task_id, context.context_id)
         runtime = self._runtime
@@ -598,6 +775,8 @@ class ClientAgentExecutor(AgentExecutor):
             try:
                 check_prompt(get_message_text(message))
                 agent.resolve_params(find_data(list(message.parts), PARAMS))
+                if agent.interface != 'stdio-agent' and has_files(list(message.parts)):
+                    raise CatalogError(f'{agent.id} does not take attachments')
             except CatalogError as exc:
                 await updater.reject(_say(updater, str(exc)))
                 return
@@ -615,6 +794,19 @@ class ClientAgentExecutor(AgentExecutor):
                     )
                 )
                 return
+        elif pending.kind == 'local-question':
+            assert pending.run is not None
+            run = pending.run
+            question_id, run.question_id = run.question_id, ''
+            await updater.start_work()
+            try:
+                await run.session.answer(question_id, get_message_text(context.message) or None)
+            except (AdapterError, OSError) as exc:
+                await end_local_run(run)
+                await updater.failed(_say(updater, str(exc)))
+                return
+            await self._pump(run, context.task_id, updater)
+            return
         else:
             approved = _approved(context.message)
             runtime.audit.write(agent=agent.id, install=agent.version, decision='approved' if approved else 'refused')
@@ -626,18 +818,51 @@ class ClientAgentExecutor(AgentExecutor):
 
         await updater.start_work()
         cancel = threading.Event()
+        progress = thread_progress(updater, asyncio.get_running_loop(), cancel)
+        try:
+            await asyncio.to_thread(host.ensure, agent.id, progress, cancel)
+            if agent.interface == 'stdio-agent':
+                run = await self._open(agent, message, context.task_id)
+            else:
+                await self._one_shot(agent, message, updater, cancel)
+                return
+        except asyncio.CancelledError:
+            cancel.set()
+            raise
+        except (InstallError, OperationError, AdapterError, CatalogError, AttachmentError) as exc:
+            await updater.failed(_say(updater, str(exc)))
+            return
+        await self._pump(run, context.task_id, updater)
+
+    async def _open(self, agent: AgentSpec, message: Message, task_id: str) -> LocalRun:
+        """Starts a stdio agent with the request and its attachments."""
+        host = self._runtime.host
+        assert host is not None
+        work_dir = self._runtime.root / 'work' / task_id
+        try:
+            files = save_files(list(message.parts), work_dir / 'attachments')
+            params = find_data(list(message.parts), PARAMS)
+            work_dir.mkdir(parents=True, exist_ok=True)
+            session = AsyncStdioSession(await asyncio.to_thread(host.open_stdio, agent.id, params, work_dir))
+        except BaseException:
+            shutil.rmtree(work_dir, ignore_errors=True)
+            raise
+        run = LocalRun(session, work_dir)
+        try:
+            # Agents on this PC read the PC themselves: there are no capabilities to request.
+            await session.start(get_message_text(message), agent.resolve_params(params), files, [], work_dir)
+        except BaseException:
+            await end_local_run(run)
+            raise
+        return run
+
+    async def _one_shot(self, agent: AgentSpec, message: Message, updater: TaskUpdater, cancel: threading.Event) -> None:
+        host = self._runtime.host
+        assert host is not None
         loop = asyncio.get_running_loop()
-
-        def progress(text: str) -> None:
-            if not cancel.is_set():
-                asyncio.run_coroutine_threadsafe(
-                    updater.update_status(TaskState.TASK_STATE_WORKING, message=_say(updater, text)), loop
-                ).result(timeout=30)
-
         artifact_id = secrets.token_hex(8)
 
         def run() -> None:
-            host.ensure(agent.id, progress, cancel)
             sent = 0
             prompt = get_message_text(message)
             for chunk in host.invoke(agent.id, prompt, find_data(list(message.parts), PARAMS)):
@@ -650,20 +875,59 @@ class ClientAgentExecutor(AgentExecutor):
                     ).result(timeout=30)
                     sent += 1
 
-        try:
-            await asyncio.to_thread(run)
-        except asyncio.CancelledError:
-            cancel.set()
-            raise
-        except (InstallError, OperationError, AdapterError, CatalogError) as exc:
-            await updater.failed(_say(updater, str(exc)))
-            return
+        await asyncio.to_thread(run)
         await updater.complete()
 
+    async def _pump(self, run: LocalRun, task_id: str, updater: TaskUpdater) -> None:
+        """Forwards what the stdio agent produces until it finishes, fails or asks the person."""
+        parked = False
+        try:
+            while True:
+                event = await run.session.next_event()
+                kind = event.get('type')
+                if kind == 'output':
+                    text = str(event.get('text') or '')
+                    if text:
+                        await updater.add_artifact(
+                            [new_text_part(text)], artifact_id=run.artifact_id, name='output', append=run.chunks_sent > 0
+                        )
+                        run.chunks_sent += 1
+                elif kind == 'progress':
+                    await updater.update_status(TaskState.TASK_STATE_WORKING, message=_say(updater, str(event.get('text') or '')))
+                elif kind == 'question':
+                    run.question_id = str(event.get('id') or secrets.token_hex(4))
+                    self._runtime.pending[task_id] = Pending('local-question', self._agent_id, run=run)
+                    parked = True
+                    await updater.requires_input(_say(updater, str(event.get('text') or 'The agent has a question.')))
+                    return
+                elif kind == 'capability_request':
+                    await run.session.provide(
+                        str(event.get('id') or ''),
+                        {'ok': False, 'error': 'an agent that runs on this PC reads the PC itself; nothing to request'},
+                        [],
+                    )
+                elif kind == 'error':
+                    await updater.failed(_say(updater, str(event.get('message') or 'the agent reported an error')))
+                    return
+                elif kind == 'done':
+                    if run.chunks_sent:
+                        await updater.add_artifact(
+                            [new_text_part('')], artifact_id=run.artifact_id, name='output', append=True, last_chunk=True
+                        )
+                    await updater.complete()
+                    return
+                else:
+                    logger.warning('%s sent an unknown event type %r', self._agent_id, kind)
+        except (AdapterError, OSError) as exc:
+            await updater.failed(_say(updater, str(exc)))
+        finally:
+            if not parked:
+                await end_local_run(run)
+
     async def cancel(self, context: RequestContext, event_queue: EventQueue) -> None:
-        """Drops a pending install question and cancels the task."""
+        """Drops a pending question (stopping the agent that asked it) and cancels the task."""
         assert context.task_id and context.context_id
-        self._runtime.pending.pop(context.task_id, None)
+        self._runtime.drop_pending(context.task_id)
         await TaskUpdater(event_queue, context.task_id, context.context_id).cancel()
 
 

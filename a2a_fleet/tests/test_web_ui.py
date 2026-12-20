@@ -226,3 +226,55 @@ def test_the_screens_in_a_real_browser(world, tmp_path):
     order = seen['order']
     assert order.index('card consent') < len(order) - 1 - order[::-1].index('message-text')
     assert (tmp_path / 'ui.png').stat().st_size > 10_000
+
+
+def test_the_page_answers_an_agent_question_and_asks_before_pc_tools(world):
+    page = Page(world).sign_in()
+    events = page.ask({'agent': 'report-builder', 'text': 'Team A'},
+                      decide=lambda question: True if question['kind'] == 'consent' else 'week 51')  # fmt: skip
+    asked = [event for event in events if event['type'] == 'question']
+    assert [question['kind'] for question in asked] == ['consent', 'text']
+    assert asked[1]['text'].startswith('Which period')
+    assert 'Period: week 51' in output(events) and end(events)['state'] == 'completed'
+
+    claude = ScriptedClaude(
+        SimpleNamespace(stop_reason='tool_use', content=[
+            SimpleNamespace(type='tool_use', id='tu_1', name='pc-notes__add_note', input={'text': 'milk'})]),
+        SimpleNamespace(stop_reason='end_turn', content=[SimpleNamespace(type='text', text='Noted.')]),
+    )  # fmt: skip
+    world.gateway._claude_client_factory = lambda: claude
+    agents = {agent['id']: agent for agent in page.http.get('/ui/api/agents').json()['agents']}
+    assert agents['notes-assistant']['pc_mcp_servers'] == ['pc-notes']
+    events = page.ask({'agent': 'notes-assistant', 'text': 'Note: milk'})
+    details = [event['detail'] for event in events if event['type'] == 'question']
+    assert [(d['kind'], d.get('used_by')) for d in details] == [('install', 'notes-assistant'), ('mcp_call', None)]
+    assert details[1]['args'] == {'server': 'pc-notes', 'tool': 'add_note', 'arguments': {'text': 'milk'}}
+    assert output(events) == 'Noted.'
+
+
+@pytest.mark.skipif(not _node_playwright(), reason='needs node with playwright')
+def test_pc_side_agent_forms_in_a_real_browser(world, tmp_path):
+    import subprocess
+    from pathlib import Path
+
+    claude = ScriptedClaude(
+        SimpleNamespace(stop_reason='tool_use', content=[
+            SimpleNamespace(type='tool_use', id='tu_1', name='pc-notes__add_note', input={'text': '우유 사기'})]),
+        SimpleNamespace(stop_reason='end_turn', content=[SimpleNamespace(type='text', text='메모했습니다: 우유 사기')]),
+    )  # fmt: skip
+    world.gateway._claude_client_factory = lambda: claude
+    script = Path(__file__).parent / 'browser' / 'ui_pc_tools.cjs'
+    result = subprocess.run(
+        ['node', str(script), Page(world).login_url(), str(tmp_path / 'pc-tools.png')],
+        capture_output=True, text=True, timeout=120, check=False,
+    )  # fmt: skip
+    assert result.returncode == 0, result.stderr
+    seen = json.loads(result.stdout.strip().splitlines()[-1])
+    assert seen['errors'] == []
+    install, question, tool_install, tool_call = seen['cards']
+    assert '설치 요청 · report-builder' in install
+    assert 'Which period' in question
+    assert '설치 요청 · pc-notes' in tool_install and 'notes-assistant 에이전트가 쓰는 도구' in tool_install
+    assert 'PC 도구 실행 · pc-notes' in tool_call and 'pc-notes: add_note' in tool_call and '우유 사기' in tool_call
+    assert 'Period: 12월 셋째 주' in seen['reportOutput']
+    assert seen['notesOutput'] == '메모했습니다: 우유 사기'

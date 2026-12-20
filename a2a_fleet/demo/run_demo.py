@@ -1,8 +1,9 @@
 """End-to-end demo on one machine: package repository, gateway, and one PC's local runtime.
 
     python demo/run_demo.py                 # everything that needs no model
-    python demo/run_demo.py --with-claude   # also the claude agents (db-helper uses the MCP server);
-                                            # needs Claude credentials for the gateway process
+    python demo/run_demo.py --with-claude   # also the claude agents (db-helper uses the gateway's MCP
+                                            # server, notes-assistant the one on the PC); needs Claude
+                                            # credentials for the gateway process
     python demo/run_demo.py --with-glm      # also db-helper-glm: GLM-5.3 through the pi agent;
                                             # needs pi on PATH and ZAI_API_KEY for the gateway process
 
@@ -130,12 +131,20 @@ def main() -> None:
         print('\n=== an agent that runs on the PC itself, installed only with her yes ===', flush=True)
         client('ask', 'echo-cli', 'hello from this PC', '-p', 'upper=true', '--no', expect_failure=True)
         client('ask', 'echo-cli', 'hello from this PC', '-p', 'upper=true', '--yes')
+        print('\n=== an agent on the PC that asks alice a question while it works ===', flush=True)
+        client('ask', 'report-builder', 'Team A', '--file', str(WORK / 'report.txt'), '--yes', '--answer', 'week 51')
+        print('\n=== an agent with its own HTTP API, called from the catalog\'s request template ===', flush=True)
+        client('ask', 'faq-http', 'My VPN does not connect', '-p', 'lang=ko')
         question = "Summarize last week's incidents and tell me whether one explains my full disk."
         print('\n=== Claude with an MCP server on the gateway, and alice\'s files with her consent ===', flush=True)
         if args.with_claude:
             client('ask', 'db-helper', question, '--yes')
             client('ask', 'db-helper', 'Which of those was the most severe, and is it fixed?', '--continue', '--yes')
             client('ask', 'pc-assistant', 'What takes the most space in my shared folders?', '--yes')
+            print('\n=== Claude with an MCP server on alice\'s PC: installed, and each call asked, with her yes ===',
+                  flush=True)  # fmt: skip
+            client('ask', 'notes-assistant', 'Note that the VPN certificate must be renewed on Friday.', '--yes')
+            client('ask', 'notes-assistant', 'What did I note about the VPN?', '--continue', '--yes')
         else:
             print('(skipped: run with --with-claude once the gateway has Claude credentials)', flush=True)
         print('\n=== the same with GLM-5.3 through the pi agent ===', flush=True)
