@@ -1,0 +1,103 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1240 968" width="1240" height="968" role="img" aria-label="서버의 Claude 에이전트가 PC의 MCP 서버를 쓸 때: 처음 한 번 설치 동의, 도구를 쓸 때마다 PC 정책에 따른 확인" font-family="'Noto Sans KR','Malgun Gothic','Apple SD Gothic Neo',sans-serif">
+<defs><marker id="head" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#374151"/></marker><marker id="head-ask" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#c2410c"/></marker></defs>
+<rect width="1240" height="968" fill="#ffffff"/>
+<text x="40" y="44" font-size="21" font-weight="700" text-anchor="start" fill="#1f2937">예: 서버의 Claude가 PC의 MCP 도구를 쓰는 순서</text>
+<text x="40" y="70" font-size="13.5" font-weight="400" text-anchor="start" fill="#4b5563">처음 한 번은 설치 동의, 그다음은 도구를 쓸 때마다 PC 정책(기본 ask)에 따라 확인합니다. 점은 게이트웨이를 거치는 곳입니다.</text>
+<rect x="20" y="96" width="680" height="826" rx="16" fill="#fff8ec" stroke="#efc46e" stroke-width="1.5"/>
+<rect x="720" y="96" width="500" height="826" rx="16" fill="#eef3fc" stroke="#a8bff0" stroke-width="1.5"/>
+<text x="36" y="118" font-size="13" font-weight="700" text-anchor="start" fill="#c98a1c">사용자 PC</text>
+<text x="736" y="118" font-size="13" font-weight="700" text-anchor="start" fill="#4f76c7">중앙 서버</text>
+<line x1="125" y1="172" x2="125" y2="892" stroke="#9ca3af" stroke-width="1.2" stroke-dasharray="4 4"/>
+<rect x="30" y="124" width="190" height="48" rx="10" fill="#fff" stroke="#c98a1c" stroke-width="1.5"/>
+<text x="125" y="145.25" font-size="14" font-weight="700" text-anchor="middle" fill="#1f2937">사용자</text>
+<text x="125" y="162.75" font-size="11.5" font-weight="400" text-anchor="middle" fill="#4b5563">브라우저 화면</text>
+<line x1="360" y1="172" x2="360" y2="892" stroke="#9ca3af" stroke-width="1.2" stroke-dasharray="4 4"/>
+<rect x="265" y="124" width="190" height="48" rx="10" fill="#fff" stroke="#c98a1c" stroke-width="1.5"/>
+<text x="360" y="145.25" font-size="14" font-weight="700" text-anchor="middle" fill="#1f2937">로컬 런타임</text>
+<text x="360" y="162.75" font-size="11.5" font-weight="400" text-anchor="middle" fill="#4b5563">PC 정책 · 감사 로그</text>
+<line x1="585" y1="172" x2="585" y2="892" stroke="#9ca3af" stroke-width="1.2" stroke-dasharray="4 4"/>
+<rect x="490" y="124" width="190" height="48" rx="10" fill="#fff" stroke="#c98a1c" stroke-width="1.5"/>
+<text x="585" y="145.25" font-size="14" font-weight="700" text-anchor="middle" fill="#1f2937">pc-notes</text>
+<text x="585" y="162.75" font-size="11.5" font-weight="400" text-anchor="middle" fill="#4b5563">PC의 MCP 서버</text>
+<line x1="840" y1="172" x2="840" y2="892" stroke="#9ca3af" stroke-width="1.2" stroke-dasharray="4 4"/>
+<rect x="745" y="124" width="190" height="48" rx="10" fill="#fff" stroke="#4f76c7" stroke-width="1.5"/>
+<text x="840" y="145.25" font-size="14" font-weight="700" text-anchor="middle" fill="#1f2937">게이트웨이</text>
+<text x="840" y="162.75" font-size="11.5" font-weight="400" text-anchor="middle" fill="#4b5563">선언 · 접근 확인</text>
+<line x1="1070" y1="172" x2="1070" y2="892" stroke="#9ca3af" stroke-width="1.2" stroke-dasharray="4 4"/>
+<rect x="975" y="124" width="190" height="48" rx="10" fill="#fff" stroke="#4f76c7" stroke-width="1.5"/>
+<text x="1070" y="145.25" font-size="14" font-weight="700" text-anchor="middle" fill="#1f2937">notes-assistant</text>
+<text x="1070" y="162.75" font-size="11.5" font-weight="400" text-anchor="middle" fill="#4b5563">Claude 에이전트</text>
+<text x="30" y="200" font-size="12" font-weight="700" text-anchor="start" fill="#4b5563">1</text>
+<polyline points="129,196 354,196" fill="none" stroke="#374151" stroke-width="1.6" marker-end="url(#head)"/>
+<rect x="176.76875" y="175.5" width="131.46249999999998" height="19.5" rx="4" fill="#ffffff" fill-opacity="0.92"/>
+<text x="242.5" y="189" font-size="12.5" font-weight="400" text-anchor="middle" fill="#1f2937">“우유 사기 메모해 줘”</text>
+<text x="30" y="244" font-size="12" font-weight="700" text-anchor="start" fill="#4b5563">2</text>
+<polyline points="364,240 834,240" fill="none" stroke="#374151" stroke-width="1.6" marker-end="url(#head)"/>
+<rect x="529.875" y="219.5" width="140.25" height="19.5" rx="4" fill="#ffffff" fill-opacity="0.92"/>
+<text x="600" y="233" font-size="12.5" font-weight="400" text-anchor="middle" fill="#1f2937">A2A 요청 (사용자 토큰)</text>
+<text x="30" y="288" font-size="12" font-weight="700" text-anchor="start" fill="#4b5563">3</text>
+<polyline points="844,284 1064,284" fill="none" stroke="#374151" stroke-width="1.6" marker-end="url(#head)"/>
+<rect x="923.46875" y="263.5" width="63.0625" height="19.5" rx="4" fill="#ffffff" fill-opacity="0.92"/>
+<text x="955" y="277" font-size="12.5" font-weight="400" text-anchor="middle" fill="#1f2937">대화 시작</text>
+<text x="30" y="332" font-size="12" font-weight="700" text-anchor="start" fill="#4b5563">4</text>
+<polyline points="1066,328 366,328" fill="none" stroke="#c2410c" stroke-width="2" marker-end="url(#head-ask)"/>
+<circle cx="840" cy="328" r="4" fill="#4f76c7"/>
+<rect x="600.81875" y="307.5" width="228.36249999999998" height="19.5" rx="4" fill="#ffffff" fill-opacity="0.92"/>
+<text x="715" y="321" font-size="12.5" font-weight="700" text-anchor="middle" fill="#c2410c">pc-notes 도구 목록 요청 (mcp_tools)</text>
+<text x="30" y="376" font-size="12" font-weight="700" text-anchor="start" fill="#4b5563">5</text>
+<polyline points="356,372 131,372" fill="none" stroke="#c2410c" stroke-width="2" marker-end="url(#head-ask)"/>
+<rect x="147.675" y="351.5" width="189.65" height="19.5" rx="4" fill="#ffffff" fill-opacity="0.92"/>
+<text x="242.5" y="365" font-size="12.5" font-weight="700" text-anchor="middle" fill="#c2410c">설치 동의 카드 (아직 설치 안 됨)</text>
+<text x="30" y="420" font-size="12" font-weight="700" text-anchor="start" fill="#4b5563">6</text>
+<polyline points="129,416 354,416" fill="none" stroke="#374151" stroke-width="1.6" marker-end="url(#head)"/>
+<rect x="224.625" y="395.5" width="35.75" height="19.5" rx="4" fill="#ffffff" fill-opacity="0.92"/>
+<text x="242.5" y="409" font-size="12.5" font-weight="400" text-anchor="middle" fill="#1f2937">허용</text>
+<text x="30" y="464" font-size="12" font-weight="700" text-anchor="start" fill="#4b5563">7</text>
+<polyline points="364,460 579,460" fill="none" stroke="#374151" stroke-width="1.6" marker-end="url(#head)"/>
+<rect x="403.20625" y="439.5" width="138.58749999999998" height="19.5" rx="4" fill="#ffffff" fill-opacity="0.92"/>
+<text x="472.5" y="453" font-size="12.5" font-weight="400" text-anchor="middle" fill="#1f2937">설치 · 시작 · 도구 목록</text>
+<text x="30" y="508" font-size="12" font-weight="700" text-anchor="start" fill="#4b5563">8</text>
+<polyline points="581,504 366,504" fill="none" stroke="#374151" stroke-width="1.6" stroke-dasharray="6 4" marker-end="url(#head)"/>
+<rect x="397.50625" y="483.5" width="149.98749999999995" height="19.5" rx="4" fill="#ffffff" fill-opacity="0.92"/>
+<text x="472.5" y="497" font-size="12.5" font-weight="400" text-anchor="middle" fill="#1f2937">add_note · list_notes</text>
+<text x="30" y="552" font-size="12" font-weight="700" text-anchor="start" fill="#4b5563">9</text>
+<polyline points="364,548 1064,548" fill="none" stroke="#374151" stroke-width="1.6" stroke-dasharray="6 4" marker-end="url(#head)"/>
+<circle cx="840" cy="548" r="4" fill="#4f76c7"/>
+<rect x="683.46875" y="527.5" width="63.0625" height="19.5" rx="4" fill="#ffffff" fill-opacity="0.92"/>
+<text x="715" y="541" font-size="12.5" font-weight="400" text-anchor="middle" fill="#1f2937">도구 목록</text>
+<text x="30" y="596" font-size="12" font-weight="700" text-anchor="start" fill="#4b5563">10</text>
+<polyline points="1066,592 366,592" fill="none" stroke="#c2410c" stroke-width="2" marker-end="url(#head-ask)"/>
+<circle cx="840" cy="592" r="4" fill="#4f76c7"/>
+<rect x="617.91875" y="571.5" width="194.1625" height="19.5" rx="4" fill="#ffffff" fill-opacity="0.92"/>
+<text x="715" y="585" font-size="12.5" font-weight="700" text-anchor="middle" fill="#c2410c">add_note 호출 요청 (mcp_call)</text>
+<text x="30" y="640" font-size="12" font-weight="700" text-anchor="start" fill="#4b5563">11</text>
+<polyline points="356,636 131,636" fill="none" stroke="#c2410c" stroke-width="2" marker-end="url(#head-ask)"/>
+<rect x="143.875" y="615.5" width="197.25" height="19.5" rx="4" fill="#ffffff" fill-opacity="0.92"/>
+<text x="242.5" y="629" font-size="12.5" font-weight="700" text-anchor="middle" fill="#c2410c">PC 도구 실행 카드 (PC 정책: ask)</text>
+<text x="30" y="684" font-size="12" font-weight="700" text-anchor="start" fill="#4b5563">12</text>
+<polyline points="129,680 354,680" fill="none" stroke="#374151" stroke-width="1.6" marker-end="url(#head)"/>
+<rect x="224.625" y="659.5" width="35.75" height="19.5" rx="4" fill="#ffffff" fill-opacity="0.92"/>
+<text x="242.5" y="673" font-size="12.5" font-weight="400" text-anchor="middle" fill="#1f2937">허용</text>
+<text x="30" y="728" font-size="12" font-weight="700" text-anchor="start" fill="#4b5563">13</text>
+<polyline points="364,724 579,724" fill="none" stroke="#374151" stroke-width="1.6" marker-end="url(#head)"/>
+<rect x="425.29375" y="703.5" width="94.4125" height="19.5" rx="4" fill="#ffffff" fill-opacity="0.92"/>
+<text x="472.5" y="717" font-size="12.5" font-weight="400" text-anchor="middle" fill="#1f2937">add_note 실행</text>
+<text x="30" y="772" font-size="12" font-weight="700" text-anchor="start" fill="#4b5563">14</text>
+<polyline points="581,768 366,768" fill="none" stroke="#374151" stroke-width="1.6" stroke-dasharray="6 4" marker-end="url(#head)"/>
+<rect x="432.3" y="747.5" width="80.39999999999999" height="19.5" rx="4" fill="#ffffff" fill-opacity="0.92"/>
+<text x="472.5" y="761" font-size="12.5" font-weight="400" text-anchor="middle" fill="#1f2937">메모 #1 저장</text>
+<text x="30" y="816" font-size="12" font-weight="700" text-anchor="start" fill="#4b5563">15</text>
+<polyline points="364,812 1064,812" fill="none" stroke="#374151" stroke-width="1.6" stroke-dasharray="6 4" marker-end="url(#head)"/>
+<circle cx="840" cy="812" r="4" fill="#4f76c7"/>
+<rect x="697.125" y="791.5" width="35.75" height="19.5" rx="4" fill="#ffffff" fill-opacity="0.92"/>
+<text x="715" y="805" font-size="12.5" font-weight="400" text-anchor="middle" fill="#1f2937">결과</text>
+<text x="30" y="860" font-size="12" font-weight="700" text-anchor="start" fill="#4b5563">16</text>
+<polyline points="1066,856 131,856" fill="none" stroke="#374151" stroke-width="1.6" stroke-dasharray="6 4" marker-end="url(#head)"/>
+<circle cx="840" cy="856" r="4" fill="#4f76c7"/>
+<rect x="516.56875" y="835.5" width="161.86249999999998" height="19.5" rx="4" fill="#ffffff" fill-opacity="0.92"/>
+<text x="597.5" y="849" font-size="12.5" font-weight="400" text-anchor="middle" fill="#1f2937">“메모했습니다” (스트리밍)</text>
+<polyline points="1176,318 1186,318 1186,558 1176,558" fill="none" stroke="#4b5563" stroke-width="1.4"/>
+<text x="1198" y="438" font-size="12.5" font-weight="700" text-anchor="middle" fill="#4b5563" transform="rotate(90 1198 438)">대화를 시작할 때 한 번</text>
+<polyline points="1176,582 1186,582 1186,822 1176,822" fill="none" stroke="#4b5563" stroke-width="1.4"/>
+<text x="1198" y="702" font-size="12.5" font-weight="700" text-anchor="middle" fill="#4b5563" transform="rotate(90 1198 702)">도구를 쓸 때마다</text>
+</svg>

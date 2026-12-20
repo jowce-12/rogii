@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1260 1000" width="1260" height="1000" role="img" aria-label="요청은 실행 위치에 따라 PC 또는 서버로 가고, PC가 필요한 모든 순간에는 PC가 판단한다" font-family="'Noto Sans KR','Malgun Gothic','Apple SD Gothic Neo',sans-serif">
+<defs><marker id="head" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#374151"/></marker><marker id="head-ask" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#c2410c"/></marker></defs>
+<rect width="1260" height="1000" fill="#ffffff"/>
+<text x="40" y="44" font-size="21" font-weight="700" text-anchor="start" fill="#1f2937">요청 하나가 처리되는 순서</text>
+<text x="40" y="70" font-size="13.5" font-weight="400" text-anchor="start" fill="#4b5563">실행 위치(runs_on)에 따라 갈리고, PC의 정보 · 도구 · 사람이 필요하면 언제나 PC 쪽에서 결정합니다 (주황색).</text>
+<rect x="480" y="96" width="300" height="46" rx="23" fill="#fff" stroke="#374151" stroke-width="1.5"/>
+<text x="630" y="125" font-size="14" font-weight="700" text-anchor="middle" fill="#1f2937">사용자가 에이전트에게 요청</text>
+<polyline points="630,142 630,172" fill="none" stroke="#374151" stroke-width="1.6" marker-end="url(#head)"/>
+<rect x="430" y="172" width="400" height="52" rx="10" fill="#fff" stroke="#c98a1c" stroke-width="1.5"/>
+<text x="630" y="194.75" font-size="14" font-weight="700" text-anchor="middle" fill="#1f2937">로컬 런타임이 받음</text>
+<text x="630" y="213.25" font-size="12.5" font-weight="400" text-anchor="middle" fill="#4b5563">127.0.0.1 · 로컬 토큰 · 이 사용자가 쓸 수 있는 에이전트만</text>
+<polyline points="630,224 630,248" fill="none" stroke="#374151" stroke-width="1.6" marker-end="url(#head)"/>
+<polygon points="630,248 755,296 630,344 505,296" fill="#fff" stroke="#374151" stroke-width="1.5"/>
+<text x="630" y="292" font-size="13" font-weight="700" text-anchor="middle" fill="#1f2937">어디서 실행?</text>
+<text x="630" y="310" font-size="13" font-weight="400" text-anchor="middle" fill="#4b5563">카탈로그의 runs_on</text>
+<polyline points="505,296 330,296 330,358" fill="none" stroke="#374151" stroke-width="1.6" marker-end="url(#head)"/>
+<text x="418" y="288" font-size="12.5" font-weight="400" text-anchor="middle" fill="#1f2937">PC (client)</text>
+<polyline points="755,296 880,296 880,380" fill="none" stroke="#374151" stroke-width="1.6" marker-end="url(#head)"/>
+<text x="818" y="288" font-size="12.5" font-weight="400" text-anchor="middle" fill="#1f2937">서버 (server)</text>
+<polygon points="330,358 440,400 330,442 220,400" fill="#fff" stroke="#374151" stroke-width="1.5"/>
+<text x="330" y="405" font-size="13" font-weight="700" text-anchor="middle" fill="#1f2937">설치돼 있나?</text>
+<polyline points="330,442 330,480" fill="none" stroke="#374151" stroke-width="1.6" marker-end="url(#head)"/>
+<text x="338" y="466" font-size="12.5" font-weight="400" text-anchor="start" fill="#1f2937">아니오</text>
+<rect x="210" y="480" width="240" height="56" rx="10" fill="#fff1e6" stroke="#c2410c" stroke-width="2"/>
+<text x="330" y="504.75" font-size="14" font-weight="700" text-anchor="middle" fill="#1f2937">설치 동의 카드</text>
+<text x="330" y="523.25" font-size="12.5" font-weight="400" text-anchor="middle" fill="#4b5563">이름 · 버전 · 설명을 보고 결정</text>
+<polyline points="210,508 162,508" fill="none" stroke="#374151" stroke-width="1.6" marker-end="url(#head)"/>
+<text x="186" y="500" font-size="12.5" font-weight="400" text-anchor="middle" fill="#1f2937">거부</text>
+<rect x="40" y="488" width="122" height="40" rx="20" fill="#fff" stroke="#374151" stroke-width="1.5"/>
+<text x="101" y="513.5" font-size="13" font-weight="700" text-anchor="middle" fill="#1f2937">거절로 끝</text>
+<polyline points="330,536 330,566" fill="none" stroke="#374151" stroke-width="1.6" marker-end="url(#head)"/>
+<text x="338" y="556" font-size="12.5" font-weight="400" text-anchor="start" fill="#1f2937">허용</text>
+<rect x="210" y="566" width="240" height="56" rx="10" fill="#fff" stroke="#c98a1c" stroke-width="1.5"/>
+<text x="330" y="590.75" font-size="14" font-weight="700" text-anchor="middle" fill="#1f2937">패키지 받기 · 설치</text>
+<text x="330" y="609.25" font-size="12.5" font-weight="400" text-anchor="middle" fill="#4b5563">SHA-256이 맞을 때만 풀고 실행</text>
+<polyline points="330,622 330,652" fill="none" stroke="#374151" stroke-width="1.6" marker-end="url(#head)"/>
+<polyline points="440,400 500,400 500,680 450,680" fill="none" stroke="#374151" stroke-width="1.6" marker-end="url(#head)"/>
+<text x="470" y="392" font-size="12.5" font-weight="400" text-anchor="middle" fill="#1f2937">예</text>
+<rect x="210" y="652" width="240" height="56" rx="10" fill="#fff" stroke="#c98a1c" stroke-width="1.5"/>
+<text x="330" y="676.75" font-size="14" font-weight="700" text-anchor="middle" fill="#1f2937">PC에서 실행</text>
+<text x="330" y="695.25" font-size="12.5" font-weight="400" text-anchor="middle" fill="#4b5563">cli · stdio · http · openai-http</text>
+<polyline points="330,708 330,748" fill="none" stroke="#374151" stroke-width="1.6" marker-end="url(#head)"/>
+<polygon points="330,748 440,790 330,832 220,790" fill="#fff" stroke="#374151" stroke-width="1.5"/>
+<text x="330" y="786" font-size="13" font-weight="700" text-anchor="middle" fill="#1f2937">사람에게 물을 것?</text>
+<text x="330" y="804" font-size="13" font-weight="400" text-anchor="middle" fill="#4b5563">stdio의 question</text>
+<polyline points="220,790 192,790" fill="none" stroke="#374151" stroke-width="1.6" marker-end="url(#head)"/>
+<text x="206" y="782" font-size="12.5" font-weight="400" text-anchor="middle" fill="#1f2937">예</text>
+<rect x="30" y="762" width="162" height="56" rx="10" fill="#fff1e6" stroke="#c2410c" stroke-width="2"/>
+<text x="111" y="786.5" font-size="13.5" font-weight="700" text-anchor="middle" fill="#1f2937">질문 카드</text>
+<text x="111" y="805" font-size="12.5" font-weight="400" text-anchor="middle" fill="#4b5563">사람의 답을 전달</text>
+<polyline points="111,762 111,680 210,680" fill="none" stroke="#374151" stroke-width="1.6" marker-end="url(#head)"/>
+<text x="118" y="724" font-size="12.5" font-weight="400" text-anchor="start" fill="#1f2937">답을 받고 계속</text>
+<polyline points="330,832 330,942 390,942" fill="none" stroke="#374151" stroke-width="1.6" marker-end="url(#head)"/>
+<text x="338" y="858" font-size="12.5" font-weight="400" text-anchor="start" fill="#1f2937">아니오</text>
+<rect x="760" y="380" width="240" height="56" rx="10" fill="#fff" stroke="#4f76c7" stroke-width="1.5"/>
+<text x="880" y="404.75" font-size="14" font-weight="700" text-anchor="middle" fill="#1f2937">게이트웨이로 전달</text>
+<text x="880" y="423.25" font-size="12.5" font-weight="400" text-anchor="middle" fill="#4b5563">A2A · 사용자 토큰</text>
+<polyline points="880,436 880,466" fill="none" stroke="#374151" stroke-width="1.6" marker-end="url(#head)"/>
+<rect x="760" y="466" width="240" height="56" rx="10" fill="#fff" stroke="#4f76c7" stroke-width="1.5"/>
+<text x="880" y="490.75" font-size="14" font-weight="700" text-anchor="middle" fill="#1f2937">인증 · 접근 제한 확인</text>
+<text x="880" y="509.25" font-size="12.5" font-weight="400" text-anchor="middle" fill="#4b5563">allowed_users (에이전트 · MCP 서버별)</text>
+<polyline points="880,522 880,552" fill="none" stroke="#374151" stroke-width="1.6" marker-end="url(#head)"/>
+<rect x="760" y="552" width="240" height="56" rx="10" fill="#fff" stroke="#4f76c7" stroke-width="1.5"/>
+<text x="880" y="576.75" font-size="14" font-weight="700" text-anchor="middle" fill="#1f2937">서버 에이전트 실행</text>
+<text x="880" y="595.25" font-size="12.5" font-weight="400" text-anchor="middle" fill="#4b5563">Claude · pi · exe · stdio · http</text>
+<polyline points="880,608 880,648" fill="none" stroke="#374151" stroke-width="1.6" marker-end="url(#head)"/>
+<polygon points="880,648 1000,690 880,732 760,690" fill="#fff" stroke="#374151" stroke-width="1.5"/>
+<text x="880" y="686" font-size="13" font-weight="700" text-anchor="middle" fill="#1f2937">PC가 필요한가?</text>
+<text x="880" y="704" font-size="13" font-weight="400" text-anchor="middle" fill="#4b5563">PC 정보 · PC 도구 · 질문</text>
+<polyline points="1000,690 1030,690" fill="none" stroke="#374151" stroke-width="1.6" marker-end="url(#head)"/>
+<text x="1015" y="682" font-size="12.5" font-weight="400" text-anchor="middle" fill="#1f2937">예</text>
+<rect x="1030" y="626" width="210" height="128" rx="10" fill="#fff1e6" stroke="#c2410c" stroke-width="2"/>
+<text x="1135" y="660" font-size="14" font-weight="700" text-anchor="middle" fill="#1f2937">PC가 판단</text>
+<text x="1135" y="678" font-size="12" font-weight="400" text-anchor="middle" fill="#4b5563">게이트웨이 · PC가 각각 선언 확인</text>
+<text x="1135" y="696" font-size="12" font-weight="400" text-anchor="middle" fill="#4b5563">PC 정책 allow / ask / deny</text>
+<text x="1135" y="714" font-size="12" font-weight="400" text-anchor="middle" fill="#4b5563">ask면 동의 카드 · 질문 카드</text>
+<text x="1135" y="732" font-size="12" font-weight="400" text-anchor="middle" fill="#4b5563">결과 또는 거절을 반환</text>
+<polyline points="1135,626 1135,580 1000,580" fill="none" stroke="#374151" stroke-width="1.6" marker-end="url(#head)"/>
+<text x="1068" y="572" font-size="12.5" font-weight="400" text-anchor="middle" fill="#1f2937">결과를 받고 계속</text>
+<polyline points="880,732 880,942 870,942" fill="none" stroke="#374151" stroke-width="1.6" marker-end="url(#head)"/>
+<text x="888" y="758" font-size="12.5" font-weight="400" text-anchor="start" fill="#1f2937">아니오</text>
+<rect x="390" y="920" width="480" height="46" rx="23" fill="#fff" stroke="#374151" stroke-width="1.5"/>
+<text x="630" y="949" font-size="14" font-weight="700" text-anchor="middle" fill="#1f2937">답이 사용자에게 스트리밍 · 모든 결정은 PC 감사 로그에</text>
+</svg>

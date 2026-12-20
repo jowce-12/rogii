@@ -6,3 +6,5 @@ build/
 dist/
 # The repository root ignores *.html; the browser screen is source, so keep it.
 !fleet/ui/index.html
+# The repository root ignores *.png; the architecture figures are documentation, so keep them.
+!docs/img/*.png
