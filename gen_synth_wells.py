@@ -16,8 +16,18 @@
 # inherits exactly one fold and must be trained/validated with it.
 # Deterministic given --seed. Output: <out>/train/{sid}__horizontal_well.csv, __typewell.csv
 # in the competition format, plus <out>/manifest.csv.
-# STATUS: generator verified (label identity, GR statistics vs real wells). Benefit for the GRU
-# is NOT established yet -- do not add to training before the real-holdout transfer gate.
+# STATUS: generator verified (label identity, GR statistics vs real wells), but the benefit for
+# the GRU is NOT PROVEN -- do not add to the official training.
+# Transfer gate (CPU proxy: 2x48 biGRU, 16-ft grid, 1600 steps for every arm, pinned folds,
+# pooled RMSE on 773 real held-out tails). Pass = >=4/5 folds better AND well-bootstrap 95% CI
+# of the delta excludes 0, fixed before the runs:
+#   screening, seed 1      real 8.979 | +m -0.148 (3/5) fail | +g1 -0.124 (3/5) fail
+#                                     | +g3 -0.255 [-0.48,-0.04] (4/5) pass
+#   confirmation, seeds 2+3 (mean)    | +g3 -0.137 [-0.36,+0.09] (3/5) FAIL
+#   same seeds as a 2-model ensemble  | +g3 -0.129 [-0.35,+0.10] (3/5)
+# g3 is better in all 3 seeds overall, but fold 4 is worse in all 3 (+0.25/+0.35/+0.45).
+# Post hoc: gain on wells with flat-baseline RMSE < 16 ft (584), loss on larger-drift wells (189).
+# Blend with fleongg/sub1/selector was not tested.
 # RUN: ROGII_DATA=. python gen_synth_wells.py --out synth [--g3 2 --g1 1 --m 1] [--seed 7]
 import argparse, json, os, time, zlib
 from collections import defaultdict
