@@ -31,6 +31,8 @@ SURF = ["ANCC", "ASTNU", "ASTNL", "EGFDU", "EGFDL", "BUDA"]
 PTS = 16              # path samples compared per GR unit
 TOL = 1.5             # ft, max RMS path mismatch for a usable GR unit
 MAX_FALLBACK = 0.20   # reject a g3 well if more of its tail than this has no unit within TOL
+G3_KNOT, G3_AMP = (2000, 5000), 1.0   # calibrated: PF/flat 0.71 vs 0.66 on real wells (v1: 1.07)
+G1_SD = 0.003                             # larger slopes leave the +-0.06 STRIDE rate grid
 WELLS, FAM, FOLD = {}, {}, {}
 
 
@@ -161,12 +163,14 @@ def make_g3(wid, rng, bank):
         if len(dc) < 0.7 * n:
             continue
         dc = np.pad(dc, (0, max(0, n + 1 - len(dc))), mode="edge")[:n + 1]
-        # knot spacing from the label segment prior (seg_prior.json: lognormal 5.75 / 0.90)
+        # Sparse knots: the parent surface already carries the short label segments, so a
+        # delta at that same density doubles the slope roughness and makes PF/STRIDE look
+        # worse than flat -- the net would then learn to distrust them (v1 did exactly that).
         knots = [0]
         while knots[-1] < n:
-            knots.append(min(n, knots[-1] + int(np.clip(rng.lognormal(5.75, 0.90), 80, 1500))))
+            knots.append(min(n, knots[-1] + int(rng.uniform(*G3_KNOT))))
         knots = np.unique(knots)
-        delta = np.interp(np.arange(n + 1), knots, (dc - (v[p:] - v[p]))[knots])
+        delta = G3_AMP * np.interp(np.arange(n + 1), knots, (dc - (v[p:] - v[p]))[knots])
         new = v[p:] + delta
         if new.min() < tt[0] + 5 or new.max() > tt[-1] - 5:
             continue
@@ -187,9 +191,9 @@ def make_g3(wid, rng, bank):
 
 def make_g1(wid, rng, _bank):
     h, t = WELLS[wid]; p = ps_index(h); md = h.MD.values.astype(float)
-    # smooth slope field: 3-6 cosine-eased nodes, slope sd 0.012 ft/ft (~0.7 deg)
+    # smooth slope field, 3-6 nodes
     k = int(rng.integers(3, 7)); xs = np.linspace(md[0], md[-1], k)
-    f = np.interp(md, xs, rng.normal(0, 0.012, k))
+    f = np.interp(md, xs, rng.normal(0, G1_SD, k))
     W = 401
     f = np.convolve(np.pad(f, W // 2, mode="edge"), np.hanning(W) / np.hanning(W).sum(), "valid")
     d = np.concatenate([[0], np.cumsum(f[1:] * np.diff(md))]); d -= d[p]
